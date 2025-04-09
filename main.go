@@ -13,8 +13,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/goflags"
+	"github.com/projectdiscovery/gologger"
+	"github.com/projectdiscovery/gologger/levels"
 )
 
 // Configuration struct to store command line arguments
@@ -58,7 +59,7 @@ var (
 
 func main() {
 	// Initialize gologger
-	gologger.DefaultLogger.SetMaxLevel(gologger.Info)
+	gologger.DefaultLogger.SetMaxLevel(levels.LevelInfo)
 
 	// Parse command line arguments using goflags
 	flagSet := goflags.NewFlagSet()
@@ -70,7 +71,7 @@ func main() {
 	)
 
 	flagSet.CreateGroup("fuzzing", "Fuzzing",
-		flagSet.StringVarP(&config.FuzzValues, "values", "v", "<b/voorivexinjected,\"voorivexinjected\",\'voorivexinjected\'", "Fuzz values separated by comma"),
+		flagSet.StringVarP(&config.FuzzValues, "values", "v", `<b/voorivexinjected,"voorivexinjected",'voorivexinjected'`, "Fuzz values separated by comma"),
 		flagSet.StringVarP(&config.GenerationStrategy, "gen-strategy", "gs", "combine", "Generation strategy: combine, replace, add"),
 		flagSet.StringVarP(&config.ValueStrategy, "val-strategy", "vs", "suffix", "Value strategy: suffix, prefix, replace"),
 		flagSet.BoolVarP(&config.VerifyInjection, "verify", "vf", false, "Verify successful injections"),
@@ -109,9 +110,9 @@ func main() {
 
 	// Configure gologger based on verbosity
 	if config.Silent {
-		gologger.DefaultLogger.SetMaxLevel(gologger.Silent)
+		gologger.DefaultLogger.SetMaxLevel(levels.LevelSilent)
 	} else if config.Verbose {
-		gologger.DefaultLogger.SetMaxLevel(gologger.Verbose)
+		gologger.DefaultLogger.SetMaxLevel(levels.LevelVerbose)
 	}
 
 	// Configure output file if specified
@@ -392,6 +393,8 @@ func worker(jobs <-chan string, wg *sync.WaitGroup, fuzzValues []string) {
 					}
 					continue
 				}
+
+				_ = statusCode // Use the statusCode variable to avoid unused variable error
 
 				// Check if any of the injected values appears in the response
 				injectionFound := false
