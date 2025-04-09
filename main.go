@@ -66,7 +66,7 @@ func main() {
 	flagSet.SetDescription("X9 - Parameter Fuzzing Tool for Bug Bounty Hunters")
 
 	flagSet.CreateGroup("input", "Input",
-		flagSet.StringVarP(&config.UrlList, "list", "l", "", "File containing list of URLs"),
+		flagSet.StringVarP(&config.UrlList, "list", "l", "", "File containing list of URLs or use - for stdin"),
 		flagSet.StringVarP(&config.ParametersFile, "params", "p", "", "File containing list of parameters to test"),
 	)
 
@@ -670,15 +670,23 @@ func writeOutput(urlStr, body, outputType string) {
 
 // Load URLs from file
 func loadUrls(filename string) []string {
-	file, err := os.Open(filename)
-	if err != nil {
-		gologger.Fatal().Msgf("Error opening URL file: %s", err)
-		return nil
+	var scanner *bufio.Scanner
+
+	// Check if we should read from stdin
+	if filename == "-" {
+		scanner = bufio.NewScanner(os.Stdin)
+	} else {
+		file, err := os.Open(filename)
+		if err != nil {
+			gologger.Fatal().Msgf("Error opening URL file: %s", err)
+			return nil
+		}
+		defer file.Close()
+		scanner = bufio.NewScanner(file)
 	}
-	defer file.Close()
 
 	var urls []string
-	scanner := bufio.NewScanner(file)
+	//scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		// Skip empty lines and comments
@@ -687,6 +695,11 @@ func loadUrls(filename string) []string {
 			line = strings.TrimPrefix(line, "<")
 			line = strings.TrimSuffix(line, ">")
 			line = strings.Trim(line, "\"'")
+
+			// Add https:// prefix if no protocol is specified
+			if !strings.HasPrefix(line, "http://") && !strings.HasPrefix(line, "https://") {
+				line = "https://" + line
+			}
 
 			urls = append(urls, line)
 		}
