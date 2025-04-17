@@ -33,9 +33,102 @@ info:
   name: X9 Parameter Injection Detection
   author: admiral
   severity: medium
-  description: Detects successful parameter injections reflected in dangerous contexts
-  tags: xss,injection,x9
+  description: Detects successful parameter injections reflected in dangerous contexts including client-side rendering
+  tags: xss,injection,x9,headless
 
+headless:
+  - steps:
+      - action: navigate
+        args:
+          url: "{{BaseURL}}"
+          wait_for_navigation: true
+          timeout: 5
+
+      - action: waitload
+
+      # Wait for any asynchronous content to load
+      - action: sleep
+        args:
+          duration: 2
+
+      # Execute JavaScript to search for reflections in the fully rendered DOM
+      - action: evaluate
+        name: dom_search
+        args:
+          expression: |
+            (() => {
+              // Check for reflected values in rendered DOM
+              const bodyContent = document.documentElement.innerHTML;
+              const patterns = [
+                'admiralinjected',
+                '<b>admiralinjected</b>',
+                '<b/admiralinjected',
+                '"admiralinjected"',
+                "'admiralinjected'"
+              ];
+              
+              for (let pattern of patterns) {
+                if (bodyContent.includes(pattern)) {
+                  return { found: true, pattern: pattern, context: getReflectionContext(pattern) };
+                }
+              }
+              
+              // Check JavaScript context via properties defined in the window object
+              const jsVars = Object.keys(window).filter(key => {
+                try {
+                  const value = window[key];
+                  return typeof value === 'string' && value.includes('admiralinjected');
+                } catch (e) {
+                  return false;
+                }
+              });
+              
+              if (jsVars.length > 0) {
+                return { found: true, pattern: 'admiralinjected', context: 'javascript', variables: jsVars };
+              }
+              
+              function getReflectionContext(pattern) {
+                // Try to determine the context of reflection
+                const htmlElements = document.querySelectorAll('*');
+                for (let el of htmlElements) {
+                  // Check attributes
+                  for (let attr of el.attributes) {
+                    if (attr.value.includes(pattern)) {
+                      return 'html_attribute (' + el.tagName.toLowerCase() + '.' + attr.name + ')';
+                    }
+                  }
+                  
+                  // Check text content
+                  if (el.textContent.includes(pattern) && el.children.length === 0) {
+                    return 'text_node (' + el.tagName.toLowerCase() + ')';
+                  }
+                }
+                
+                // Default to body if specific context not found
+                return 'body';
+              }
+              
+              return { found: false };
+            })();
+
+    matchers:
+      - type: dsl
+        name: reflected-in-dom
+        dsl:
+          - "dom_search.found == true"
+    
+    extractors:
+      - type: dsl
+        name: reflection-context
+        dsl:
+          - "dom_search.context"
+      
+      - type: dsl
+        name: reflection-pattern
+        dsl:
+          - "dom_search.pattern"
+
+# Also check HTTP response directly for cases where headless might miss something
 requests:
   - method: GET
     path:
@@ -78,6 +171,12 @@ requests:
         regex:
           - "<input[^>]+value\\s*=\\s*['\"].*admiralinjected.*['\"][^>]*>"
         part: body
+      
+      # JSON reflection
+      - type: regex
+        regex:
+          - "\"[^\"]*admiralinjected[^\"]*\""
+        part: body
 
     extractors:
       - type: regex
@@ -108,6 +207,41 @@ info:
   description: Detects parameters vulnerable to open redirect
   tags: redirect,open-redirect,x9
 
+headless:
+  - steps:
+      - action: navigate
+        args:
+          url: "{{BaseURL}}"
+          wait_for_navigation: true
+
+      - action: waitload
+
+      # Execute JavaScript to check if we've been redirected to our domain
+      - action: evaluate
+        name: redirect_check
+        args:
+          expression: |
+            (() => {
+              const currentURL = window.location.href;
+              return {
+                current_url: currentURL,
+                is_redirected: currentURL.includes('admiral.com') || currentURL.includes('admiral.'),
+                hostname: window.location.hostname
+              };
+            })();
+
+    matchers:
+      - type: dsl
+        dsl:
+          - "redirect_check.is_redirected == true"
+
+    extractors:
+      - type: dsl
+        name: redirect_url
+        dsl:
+          - "redirect_check.current_url"
+
+# Also check standard HTTP methods for redirects
 requests:
   - method: GET
     path:
