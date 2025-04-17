@@ -127,3 +127,40 @@ func IsCommonFileExtension(rawURL string) bool {
 
 	return false
 }
+
+// Min returns the minimum of two integers
+func Min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// Max returns the maximum of two integers
+func Max(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// HashString returns a simple hash of a string
+func HashString(s string) string {
+	if len(s) < 100 {
+		return s
+	}
+	// Take samples from the beginning, middle and end
+	return s[:30] + s[len(s)/2-15:len(s)/2+15] + s[len(s)-30:]
+}
+
+// IsInjectionPayload returns true if the string is an injection payload
+func IsInjectionPayload(s string) bool {
+	injectionMarkers := []string{
+		"admiralinjected",
+		"<b/",
+		"'admiralinjected'",
+		"\"admiralinjected\"",
+	}
+
+	return ContainsAny(s, injectionMarkers)
+}

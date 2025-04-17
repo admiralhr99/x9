@@ -4,44 +4,65 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/admiralhr99/x9/internal/models"
 	"github.com/admiralhr99/x9/pkg/client"
 	"github.com/admiralhr99/x9/pkg/detector"
 	"github.com/admiralhr99/x9/pkg/extractor"
 	"github.com/admiralhr99/x9/pkg/output"
+	"github.com/projectdiscovery/gologger"
 )
 
 // FuzzOptions represents options for the fuzzer
 type FuzzOptions struct {
-	FuzzValues         []string
-	GenerationStrategy string
-	ValueStrategy      string
-	VerifyInjection    bool
-	ExtractParams      bool
-	ParamTypes         string
-	SmartInjection     bool
+	FuzzValues           []string
+	GenerationStrategy   string
+	ValueStrategy        string
+	VerifyInjection      bool
+	ExtractParams        bool
+	ParamTypes           string
+	SmartInjection       bool
+	DetectionSensitivity int // 1-10 scale for detection sensitivity
+	ConcurrentScans      int // Number of concurrent scans
 }
 
 // Fuzzer represents a parameter fuzzer
 type Fuzzer struct {
-	client    *client.Client
-	extractor *extractor.HTMLExtractor
-	detector  *detector.Detector
-	writer    output.Writer
-	options   FuzzOptions
-	stats     *models.Stats
+	client          *client.Client
+	extractor       *extractor.HTMLExtractor
+	detector        *detector.Detector
+	writer          output.Writer
+	options         FuzzOptions
+	stats           *models.Stats
+	parameterCache  map[string][]models.ParameterInfo // Cache discovered parameters
+	concurrentLimit chan struct{}                     // Semaphore for limiting concurrency
+	wg              sync.WaitGroup                    // WaitGroup for tracking goroutines
 }
 
-// New creates a new Fuzzer
+// New creates a new Fuzzer with default options
 func New(httpClient *client.Client, writer output.Writer, options FuzzOptions, stats *models.Stats) *Fuzzer {
+	// Set up detector with appropriate sensitivity
+	detectorOptions := detector.DefaultDetectorOptions()
+	if options.DetectionSensitivity > 0 {
+		detectorOptions.Sensitivity = options.DetectionSensitivity
+	}
+
+	// Set up concurrency
+	concurrentLimit := make(chan struct{}, 10) // Default to 10
+	if options.ConcurrentScans > 0 {
+		concurrentLimit = make(chan struct{}, options.ConcurrentScans)
+	}
+
 	return &Fuzzer{
-		client:    httpClient,
-		extractor: extractor.NewHTMLExtractor(),
-		detector:  detector.New(),
-		writer:    writer,
-		options:   options,
-		stats:     stats,
+		client:          httpClient,
+		extractor:       extractor.NewHTMLExtractor(),
+		detector:        detector.NewWithOptions(detectorOptions),
+		writer:          writer,
+		options:         options,
+		stats:           stats,
+		parameterCache:  make(map[string][]models.ParameterInfo),
+		concurrentLimit: concurrentLimit,
 	}
 }
 
@@ -58,6 +79,7 @@ func (f *Fuzzer) FuzzURL(urlStr string, parameters []string, includeOriginal boo
 	// Parse URL
 	parsedURL, err := url.Parse(urlStr)
 	if err != nil {
+		gologger.Warning().Msgf("Error parsing URL %s: %s", urlStr, err)
 		return err
 	}
 
@@ -76,38 +98,55 @@ func (f *Fuzzer) FuzzURL(urlStr string, parameters []string, includeOriginal boo
 
 	// Extract additional parameters if configured
 	var discoveredParams []models.ParameterInfo
-	if f.options.ExtractParams {
-		// Get the page content to extract forms and hidden inputs
-		_, body, statusCode, err := f.client.Get(urlStr)
-		if err != nil {
-			return err
-		}
 
-		if statusCode >= 200 && statusCode < 500 {
-			// Extract hidden inputs
-			hiddenParams := f.extractor.ExtractHiddenParameters(string(body), urlStr)
-			for _, param := range hiddenParams {
-				f.stats.AddParameter(param.Name, "hidden", urlStr)
-				discoveredParams = append(discoveredParams, param)
+	// Check if we have cached parameters for this domain
+	domainKey := parsedURL.Hostname()
+	cachedParams, hasCached := f.parameterCache[domainKey]
+
+	if f.options.ExtractParams {
+		if hasCached {
+			// Use cached parameters instead of making a new request
+			discoveredParams = cachedParams
+			gologger.Debug().Msgf("Using %d cached parameters for %s", len(cachedParams), domainKey)
+		} else {
+			// Get the page content to extract parameters
+			_, body, statusCode, err := f.client.Get(urlStr)
+			if err != nil {
+				gologger.Warning().Msgf("Error fetching URL %s: %s", urlStr, err)
+				return err
 			}
 
-			// Extract all parameters
-			allParams := f.extractor.ExtractParameters(string(body), urlStr)
-			for _, param := range allParams {
-				f.stats.AddParameter(param.Name, param.Type, urlStr)
+			if statusCode >= 200 && statusCode < 500 {
+				// Extract hidden inputs
+				hiddenParams := f.extractor.ExtractHiddenParameters(string(body), urlStr)
+				for _, param := range hiddenParams {
+					f.stats.AddParameter(param.Name, "hidden", urlStr)
+					discoveredParams = append(discoveredParams, param)
+				}
 
-				// Only add if not already in discovered params
-				isDuplicate := false
-				for _, existing := range discoveredParams {
-					if existing.Name == param.Name {
-						isDuplicate = true
-						break
+				// Extract all parameters
+				allParams := f.extractor.ExtractParameters(string(body), urlStr)
+				for _, param := range allParams {
+					f.stats.AddParameter(param.Name, param.Type, urlStr)
+
+					// Only add if not already in discovered params
+					isDuplicate := false
+					for _, existing := range discoveredParams {
+						if existing.Name == param.Name {
+							isDuplicate = true
+							break
+						}
+					}
+
+					if !isDuplicate {
+						discoveredParams = append(discoveredParams, param)
 					}
 				}
 
-				if !isDuplicate {
-					discoveredParams = append(discoveredParams, param)
-				}
+				// Cache the discovered parameters for this domain
+				f.parameterCache[domainKey] = discoveredParams
+
+				gologger.Debug().Msgf("Discovered and cached %d parameters from %s", len(discoveredParams), urlStr)
 			}
 		}
 	}
@@ -176,6 +215,11 @@ func (f *Fuzzer) FuzzURL(urlStr string, parameters []string, includeOriginal boo
 		paramsToFuzz = filteredParams
 	}
 
+	// Apply smart injection if enabled
+	if f.options.SmartInjection {
+		paramsToFuzz = f.applySmartInjection(paramsToFuzz)
+	}
+
 	// Generate fuzzed URLs based on strategy
 	strategy := newStrategy(f.options.GenerationStrategy, f.options.ValueStrategy)
 	fuzzedURLs := strategy.GenerateFuzzedURLs(parsedURL, paramsToFuzz, f.options.FuzzValues)
@@ -189,6 +233,7 @@ func (f *Fuzzer) FuzzURL(urlStr string, parameters []string, includeOriginal boo
 			// If verification is enabled, check if the injection was successful
 			_, body, statusCode, err := f.client.Get(fuzzedURL.URL)
 			if err != nil {
+				gologger.Debug().Msgf("Error making request to %s: %s", fuzzedURL.URL, err)
 				continue
 			}
 
@@ -212,11 +257,17 @@ func (f *Fuzzer) FuzzURL(urlStr string, parameters []string, includeOriginal boo
 
 				// Write the result
 				f.writer.Write(fuzzedURL)
-			} else if len(body) > 0 {
-				// No reflection but we got a response
+			} else if len(body) > 0 && f.options.SmartInjection {
+				// No reflection but might still be interesting for smart injection
 				fuzzedURL.Type = "no-reflection"
 				fuzzedURL.StatusCode = statusCode
-				f.writer.Write(fuzzedURL)
+
+				// For certain parameter types, we might want to log even without reflection
+				if fuzzedURL.ParameterType == "hidden" || fuzzedURL.ParameterType == "reusable" {
+					gologger.Debug().Msgf("No reflection for %s parameter: %s",
+						fuzzedURL.ParameterType, fuzzedURL.Parameter)
+					f.writer.Write(fuzzedURL)
+				}
 			}
 		} else {
 			// No verification, just output the URL
@@ -228,35 +279,84 @@ func (f *Fuzzer) FuzzURL(urlStr string, parameters []string, includeOriginal boo
 	return nil
 }
 
-// FuzzURLs performs fuzzing on multiple URLs
+// Apply smart injection strategies based on parameter types
+func (f *Fuzzer) applySmartInjection(params []models.ParameterInfo) []models.ParameterInfo {
+	// This would customize the injection strategy based on parameter type
+	// For now, just keep the original parameters
+	gologger.Debug().Msgf("Applying smart injection to %d parameters", len(params))
+	return params
+}
+
+// FuzzURLs performs fuzzing on multiple URLs concurrently
 func (f *Fuzzer) FuzzURLs(urls []string, parameters []string, includeOriginal bool) {
-	jobsChan := make(chan string, len(urls))
-	var wg sync.WaitGroup
+	// Create channel for distributing work
+	urlChan := make(chan string, len(urls))
 
-	// Set total URLs in stats
-	f.stats.TotalURLs = len(urls)
+	// Fill the work channel
+	for _, u := range urls {
+		urlChan <- u
+	}
+	close(urlChan)
 
-	// Create worker pool
-	for i := 0; i < 10; i++ { // Use appropriate concurrency level
-		wg.Add(1)
+	// Create worker pool based on concurrency setting
+	workerCount := cap(f.concurrentLimit)
+	gologger.Info().Msgf("Starting %d concurrent workers", workerCount)
+
+	// Progress tracking
+	processedCount := 0
+	totalCount := len(urls)
+	var progressMutex sync.Mutex
+
+	// Start progress reporting goroutine
+	if totalCount > 10 {
 		go func() {
-			defer wg.Done()
-			for urlStr := range jobsChan {
-				err := f.FuzzURL(urlStr, parameters, includeOriginal)
-				if err != nil {
-					// Handle error if needed
+			for {
+				time.Sleep(2 * time.Second)
+
+				progressMutex.Lock()
+				current := processedCount
+				progressMutex.Unlock()
+
+				if current >= totalCount {
+					break
 				}
-				f.stats.IncrementProcessedURLs()
+
+				percentage := float64(current) / float64(totalCount) * 100
+				gologger.Info().Msgf("Progress: %.1f%% (%d/%d URLs processed)",
+					percentage, current, totalCount)
 			}
 		}()
 	}
 
-	// Queue jobs
-	for _, urlStr := range urls {
-		jobsChan <- urlStr
-	}
-	close(jobsChan)
+	// Start workers
+	for i := 0; i < workerCount; i++ {
+		f.wg.Add(1)
+		go func(id int) {
+			defer f.wg.Done()
 
-	// Wait for completion
-	wg.Wait()
+			for urlStr := range urlChan {
+				// Acquire a slot in the concurrency limiter
+				f.concurrentLimit <- struct{}{}
+
+				// Process the URL
+				err := f.FuzzURL(urlStr, parameters, includeOriginal)
+				if err != nil {
+					gologger.Debug().Msgf("Worker %d: Error processing %s: %s", id, urlStr, err)
+				}
+
+				// Update progress counter
+				progressMutex.Lock()
+				processedCount++
+				f.stats.IncrementProcessedURLs()
+				progressMutex.Unlock()
+
+				// Release the concurrency slot
+				<-f.concurrentLimit
+			}
+		}(i)
+	}
+
+	// Wait for all workers to complete
+	f.wg.Wait()
+	gologger.Debug().Msg("All URL processing complete")
 }

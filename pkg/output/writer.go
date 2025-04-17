@@ -37,6 +37,11 @@ type FileWriter struct {
 	verbose       bool
 	mutex         sync.Mutex
 	uniqueResults map[string]bool
+	stats         struct {
+		dangerous int
+		reflected int
+		total     int
+	}
 }
 
 // NewFileWriter creates a new FileWriter
@@ -64,11 +69,13 @@ func (w *FileWriter) Write(result models.FuzzResult) {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
 
-	// Skip duplicates
-	if w.uniqueResults[result.URL] {
+	// Skip duplicates if they have the same URL (can be configured to allow duplicates with different parameters)
+	key := result.URL
+	if w.uniqueResults[key] {
 		return
 	}
-	w.uniqueResults[result.URL] = true
+	w.uniqueResults[key] = true
+	w.stats.total++
 
 	var output string
 
@@ -91,23 +98,55 @@ func (w *FileWriter) Write(result models.FuzzResult) {
 		// Default URL output with parameter info
 		switch result.Type {
 		case "dangerous":
-			output = fmt.Sprintf("[VULNERABLE] [%s] %s", result.Parameter, result.URL)
+			if result.ReflectionType != "" {
+				output = fmt.Sprintf("[VULNERABLE] [%s] [%s] %s", result.Parameter, result.ReflectionType, result.URL)
+			} else {
+				output = fmt.Sprintf("[VULNERABLE] [%s] %s", result.Parameter, result.URL)
+			}
 		case "reflected":
-			output = fmt.Sprintf("[REFLECTED] [%s] %s", result.Parameter, result.URL)
+			if result.ReflectionType != "" {
+				output = fmt.Sprintf("[REFLECTED] [%s] [%s] %s", result.Parameter, result.ReflectionType, result.URL)
+			} else {
+				output = fmt.Sprintf("[REFLECTED] [%s] %s", result.Parameter, result.URL)
+			}
 		default:
-			output = result.URL
+			if result.Parameter != "" {
+				output = fmt.Sprintf("[%s] [%s] %s", result.Type, result.Parameter, result.URL)
+			} else {
+				output = fmt.Sprintf("[%s] %s", result.Type, result.URL)
+			}
 		}
 	}
 
 	// Write to console based on result type and verbosity
 	switch result.Type {
 	case "dangerous":
-		gologger.Warning().Str("type", "vulnerable").Str("param", result.Parameter).Str("url", result.URL).Msg("")
+		w.stats.dangerous++
+		if result.StatusCode != 0 {
+			gologger.Warning().Msgf("Type: vulnerable, Param: %s, Context: %s, Status: %d, URL: %s",
+				result.Parameter, result.ReflectionType, result.StatusCode, result.URL)
+		} else {
+			gologger.Warning().Msgf("Type: vulnerable, Param: %s, Context: %s, URL: %s",
+				result.Parameter, result.ReflectionType, result.URL)
+		}
 	case "reflected":
-		gologger.Info().Str("type", "reflected").Str("param", result.Parameter).Str("url", result.URL).Msg("")
+		w.stats.reflected++
+		if result.StatusCode != 0 {
+			gologger.Info().Msgf("Type: reflected, Param: %s, Context: %s, Status: %d, URL: %s",
+				result.Parameter, result.ReflectionType, result.StatusCode, result.URL)
+		} else {
+			gologger.Info().Msgf("Type: reflected, Param: %s, Context: %s, URL: %s",
+				result.Parameter, result.ReflectionType, result.URL)
+		}
 	default:
 		if w.verbose {
-			gologger.Debug().Str("type", result.Type).Str("param", result.Parameter).Str("url", result.URL).Msg("")
+			if result.StatusCode != 0 {
+				gologger.Debug().Msgf("Type: %s, Param: %s, Status: %d, URL: %s",
+					result.Type, result.Parameter, result.StatusCode, result.URL)
+			} else {
+				gologger.Debug().Msgf("Type: %s, Param: %s, URL: %s",
+					result.Type, result.Parameter, result.URL)
+			}
 		}
 	}
 
@@ -117,10 +156,30 @@ func (w *FileWriter) Write(result models.FuzzResult) {
 	}
 }
 
-// Close closes the file
+// Close closes the file and prints summary statistics
 func (w *FileWriter) Close() {
+	w.mutex.Lock()
+	defer w.mutex.Unlock()
+
+	// Print summary if not in silent mode
+	if w.verbose || w.stats.dangerous > 0 || w.stats.reflected > 0 {
+		gologger.Info().Msgf("Output Summary: %d total URLs processed", w.stats.total)
+
+		if w.stats.dangerous > 0 {
+			gologger.Info().Msgf("Found %d potentially vulnerable parameters", w.stats.dangerous)
+		}
+
+		if w.stats.reflected > 0 {
+			gologger.Info().Msgf("Found %d parameters with reflections", w.stats.reflected)
+		}
+	}
+
 	if w.file != nil {
-		w.file.Close()
+		if err := w.file.Close(); err != nil {
+			gologger.Error().Msgf("Error closing output file: %s", err)
+		} else if w.stats.total > 0 {
+			gologger.Info().Msgf("Results saved to %s", w.file.Name())
+		}
 	}
 }
 
@@ -128,6 +187,11 @@ func (w *FileWriter) Close() {
 type ConsoleWriter struct {
 	verbose bool
 	mutex   sync.Mutex
+	stats   struct {
+		dangerous int
+		reflected int
+		total     int
+	}
 }
 
 // NewConsoleWriter creates a new ConsoleWriter
@@ -142,19 +206,55 @@ func (w *ConsoleWriter) Write(result models.FuzzResult) {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
 
+	w.stats.total++
+
 	switch result.Type {
 	case "dangerous":
-		gologger.Warning().Str("type", "vulnerable").Str("param", result.Parameter).Str("url", result.URL).Msg("")
+		w.stats.dangerous++
+		if result.StatusCode != 0 {
+			gologger.Warning().Msgf("Type: vulnerable, Param: %s, Context: %s, Status: %d, URL: %s",
+				result.Parameter, result.ReflectionType, result.StatusCode, result.URL)
+		} else {
+			gologger.Warning().Msgf("Type: vulnerable, Param: %s, Context: %s, URL: %s",
+				result.Parameter, result.ReflectionType, result.URL)
+		}
 	case "reflected":
-		gologger.Info().Str("type", "reflected").Str("param", result.Parameter).Str("url", result.URL).Msg("")
+		w.stats.reflected++
+		if result.StatusCode != 0 {
+			gologger.Info().Msgf("Type: reflected, Param: %s, Context: %s, Status: %d, URL: %s",
+				result.Parameter, result.ReflectionType, result.StatusCode, result.URL)
+		} else {
+			gologger.Info().Msgf("Type: reflected, Param: %s, Context: %s, URL: %s",
+				result.Parameter, result.ReflectionType, result.URL)
+		}
 	default:
 		if w.verbose {
-			gologger.Debug().Str("type", result.Type).Str("param", result.Parameter).Str("url", result.URL).Msg("")
+			if result.StatusCode != 0 {
+				gologger.Debug().Msgf("Type: %s, Param: %s, Status: %d, URL: %s",
+					result.Type, result.Parameter, result.StatusCode, result.URL)
+			} else {
+				gologger.Debug().Msgf("Type: %s, Param: %s, URL: %s",
+					result.Type, result.Parameter, result.URL)
+			}
 		}
 	}
 }
 
-// Close does nothing for ConsoleWriter
+// Close prints summary statistics for the console writer
 func (w *ConsoleWriter) Close() {
-	// Nothing to close
+	w.mutex.Lock()
+	defer w.mutex.Unlock()
+
+	// Print summary if not in silent mode
+	if w.verbose || w.stats.dangerous > 0 || w.stats.reflected > 0 {
+		gologger.Info().Msgf("Output Summary: %d total URLs processed", w.stats.total)
+
+		if w.stats.dangerous > 0 {
+			gologger.Info().Msgf("Found %d potentially vulnerable parameters", w.stats.dangerous)
+		}
+
+		if w.stats.reflected > 0 {
+			gologger.Info().Msgf("Found %d parameters with reflections", w.stats.reflected)
+		}
+	}
 }

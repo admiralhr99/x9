@@ -17,12 +17,31 @@ import (
 	"github.com/admiralhr99/x9/pkg/templates"
 )
 
+// Version information
+var (
+	version     = "2.0.0"
+	buildTime   = "unknown"
+	buildNumber = "unknown"
+	commitHash  = "unknown"
+)
+
 func main() {
+	// Initialize logger with proper levels
+	gologger.DefaultLogger.SetMaxLevel(levels.LevelInfo)
+
 	// Parse configuration
 	cfg, err := config.Parse()
 	if err != nil {
 		gologger.Fatal().Msgf("Could not parse configuration: %s", err)
 		return
+	}
+
+	// Adjust logging level based on config
+	if cfg.Silent {
+		gologger.DefaultLogger.SetMaxLevel(levels.LevelSilent)
+	} else if cfg.Verbose {
+		gologger.DefaultLogger.SetMaxLevel(levels.LevelVerbose)
+		gologger.Verbose().Msgf("Verbose logging enabled")
 	}
 
 	// Check for required arguments
@@ -33,6 +52,7 @@ func main() {
 
 	// Generate Nuclei template if requested
 	if cfg.GenerateNucleiTemplate {
+		gologger.Info().Msg("Generating Nuclei templates...")
 		templateGen := templates.New()
 		if err := templateGen.GenerateInjectionTemplate("x9-injection-detection.yaml"); err != nil {
 			gologger.Fatal().Msgf("Error generating injection template: %s", err)
@@ -42,6 +62,7 @@ func main() {
 			gologger.Fatal().Msgf("Error generating open redirect template: %s", err)
 			return
 		}
+		gologger.Info().Msg("Nuclei templates generated successfully")
 
 		// Exit if only template generation was requested
 		if cfg.UrlList == "" {
@@ -60,11 +81,13 @@ func main() {
 		}
 		defer fileWriter.Close()
 		writer = fileWriter
+		gologger.Info().Msgf("Writing output to %s", cfg.OutputFile)
 	} else {
 		writer = output.NewConsoleWriter(cfg.Verbose)
 	}
 
 	// Initialize HTTP client
+	gologger.Debug().Msg("Initializing HTTP client...")
 	clientOptions := client.Options{
 		Timeout:         cfg.RequestTimeout,
 		FollowRedirects: cfg.FollowRedirects,
@@ -82,21 +105,26 @@ func main() {
 	// Load parameters if provided
 	var parameters []string
 	if cfg.ParametersFile != "" {
+		gologger.Info().Msgf("Loading parameters from %s", cfg.ParametersFile)
 		parameters = loadParameters(cfg.ParametersFile)
+		gologger.Info().Msgf("Loaded %d parameters", len(parameters))
 	}
 
 	// Initialize statistics
 	stats := models.NewStats()
 
 	// Initialize fuzzer
+	gologger.Debug().Msg("Initializing fuzzer...")
 	fuzzOptions := fuzzer.FuzzOptions{
-		FuzzValues:         strings.Split(cfg.FuzzValues, ","),
-		GenerationStrategy: cfg.GenerationStrategy,
-		ValueStrategy:      cfg.ValueStrategy,
-		VerifyInjection:    cfg.VerifyInjection,
-		ExtractParams:      cfg.ExtractParams,
-		ParamTypes:         cfg.ParamTypes,
-		SmartInjection:     cfg.SmartInjection,
+		FuzzValues:           strings.Split(cfg.FuzzValues, ","),
+		GenerationStrategy:   cfg.GenerationStrategy,
+		ValueStrategy:        cfg.ValueStrategy,
+		VerifyInjection:      cfg.VerifyInjection,
+		ExtractParams:        cfg.ExtractParams,
+		ParamTypes:           cfg.ParamTypes,
+		SmartInjection:       cfg.SmartInjection,
+		DetectionSensitivity: cfg.DetectionSensitivity,
+		ConcurrentScans:      cfg.Concurrency,
 	}
 	fuzz := fuzzer.New(httpClient, writer, fuzzOptions, stats)
 
@@ -111,13 +139,20 @@ func main() {
 	}
 
 	// Process URLs
-	urls := loadUrls(cfg.UrlList)
+	var urls []string
+	if cfg.UrlList != "" {
+		gologger.Info().Msgf("Loading URLs from %s", cfg.UrlList)
+		urls = loadUrls(cfg.UrlList)
+		gologger.Info().Msgf("Loaded %d URLs", len(urls))
+	}
+
 	stats.TotalURLs = len(urls)
 
 	// Start timer
 	startTime := time.Now()
 
 	// Run fuzzing
+	gologger.Info().Msg("Starting fuzzing process...")
 	fuzz.FuzzURLs(urls, parameters, cfg.IncludeOriginalUrls)
 
 	// Calculate total duration
@@ -130,7 +165,14 @@ func main() {
 		gologger.Info().Msgf("Unique domains scanned: %d", stats.GetUniqueDomainsCount())
 		gologger.Info().Msgf("Unique parameters tested: %d", stats.GetUniqueParametersCount())
 		gologger.Info().Msgf("Total injections: %d", stats.TotalInjections)
-		gologger.Info().Msgf("Potential vulnerabilities found: %d", stats.VulnerableURLs)
+
+		// Use different formatting for vulnerabilities found
+		if stats.VulnerableURLs > 0 {
+			gologger.Warning().Msgf("Potential vulnerabilities found: %d", stats.VulnerableURLs)
+		} else {
+			gologger.Info().Msgf("Potential vulnerabilities found: %d", stats.VulnerableURLs)
+		}
+
 		gologger.Info().Msgf("Parameters with reflections: %d", stats.ReflectedURLs)
 		gologger.Info().Msgf("Time taken: %s", duration)
 		gologger.Info().Msg("Happy hunting!")
@@ -143,6 +185,7 @@ func loadUrls(filename string) []string {
 
 	// Check if we should read from stdin
 	if filename == "-" {
+		gologger.Debug().Msg("Reading URLs from stdin")
 		scanner = bufio.NewScanner(os.Stdin)
 	} else {
 		file, err := os.Open(filename)
@@ -216,9 +259,10 @@ func printBanner() {
  |_||_|\___/  |_|  \___//___/___|___|_|_\
  
  Parameter Fuzzing Tool for Bug Bounty Hunters
- v2.0.0
+ v` + version + `
 `
 	gologger.Print().Msgf("%s", banner)
+	gologger.Info().Msgf("X9 version %s (build: %s, commit: %s)", version, buildNumber, commitHash)
 }
 
 // Print configuration summary
@@ -233,5 +277,18 @@ func printConfig(cfg *config.Config) {
 	gologger.Info().Msgf("Extract Parameters: %v", cfg.ExtractParams)
 	gologger.Info().Msgf("Parameter Types: %s", cfg.ParamTypes)
 	gologger.Info().Msgf("Output Format: %s", cfg.OutputFormat)
+
+	if cfg.Proxy != "" {
+		gologger.Info().Msgf("Proxy: %s", cfg.Proxy)
+	}
+
+	if cfg.Headers != "" {
+		gologger.Info().Msgf("Custom Headers: Yes")
+	}
+
+	if cfg.Cookies != "" {
+		gologger.Info().Msgf("Custom Cookies: Yes")
+	}
+
 	gologger.Info().Msg("====================")
 }

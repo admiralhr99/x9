@@ -7,14 +7,62 @@ import (
 	"github.com/admiralhr99/x9/internal/models"
 )
 
-// Detector detects reflections and vulnerabilities in HTTP responses
-type Detector struct {
-	// Add any configuration options here
+// DetectorOptions contains configuration options for the detector
+type DetectorOptions struct {
+	// Sensitivity controls how strict the reflection detection is (1-10)
+	Sensitivity int
+	// MaxSampleLength is the maximum length of context samples extracted
+	MaxSampleLength int
+	// CustomPatterns allows adding custom patterns for detection
+	CustomPatterns map[string]string
+	// DisabledChecks allows disabling specific reflection checks
+	DisabledChecks map[string]bool
+	// ContextSearchDepth defines how much context to analyze around reflections
+	ContextSearchDepth int
 }
 
-// New creates a new Detector
+// DefaultDetectorOptions returns default options for the detector
+func DefaultDetectorOptions() *DetectorOptions {
+	return &DetectorOptions{
+		Sensitivity:        5,
+		MaxSampleLength:    100,
+		CustomPatterns:     make(map[string]string),
+		DisabledChecks:     make(map[string]bool),
+		ContextSearchDepth: 50,
+	}
+}
+
+// Detector detects reflections and vulnerabilities in HTTP responses
+type Detector struct {
+	options *DetectorOptions
+	// Compiled regex patterns for performance
+	jsRegex       *regexp.Regexp
+	htmlAttrRegex *regexp.Regexp
+	inputRegex    *regexp.Regexp
+	templateRegex *regexp.Regexp
+	// Cache for previously processed reflection analyses
+	reflectionCache map[string]models.ReflectionContext
+}
+
+// New creates a new Detector with default options
 func New() *Detector {
-	return &Detector{}
+	return NewWithOptions(DefaultDetectorOptions())
+}
+
+// NewWithOptions creates a new Detector with the given options
+func NewWithOptions(options *DetectorOptions) *Detector {
+	d := &Detector{
+		options:         options,
+		reflectionCache: make(map[string]models.ReflectionContext),
+	}
+
+	// Pre-compile regex patterns for performance
+	d.jsRegex = regexp.MustCompile(`var\s+\w+\s*=\s*['"].*` + regexp.QuoteMeta("admiralinjected") + `.*['"]`)
+	d.htmlAttrRegex = regexp.MustCompile(`<\w+[^>]+\w+\s*=\s*['"].*` + regexp.QuoteMeta("admiralinjected") + `.*['"][^>]*>`)
+	d.inputRegex = regexp.MustCompile(`<input[^>]+value\s*=\s*['"].*` + regexp.QuoteMeta("admiralinjected") + `.*['"][^>]*>`)
+	d.templateRegex = regexp.MustCompile("`.*" + regexp.QuoteMeta("admiralinjected") + ".*`")
+
+	return d
 }
 
 // DetectReflection checks if any of the fuzz values are reflected in the response
@@ -29,6 +77,12 @@ func (d *Detector) DetectReflection(body string, fuzzValues []string) (bool, str
 
 // AnalyzeReflection analyzes where and how a value is reflected
 func (d *Detector) AnalyzeReflection(body, fuzzValue string) models.ReflectionContext {
+	// Check if we have a cached result
+	cacheKey := fuzzValue + "|" + calculateBodyHash(body)
+	if cached, exists := d.reflectionCache[cacheKey]; exists {
+		return cached
+	}
+
 	// Initialize the reflection context
 	context := models.ReflectionContext{
 		Type:        "body",
@@ -36,54 +90,53 @@ func (d *Detector) AnalyzeReflection(body, fuzzValue string) models.ReflectionCo
 	}
 
 	// Check various contexts where the reflection could be dangerous
-	if d.isInJavaScriptContext(body, fuzzValue) {
+	if !d.isCheckDisabled("javascript") && d.isInJavaScriptContext(body, fuzzValue) {
 		context.Type = "javascript"
 		context.IsDangerous = true
 		context.Location = "JavaScript variable or string"
 
-		// Extract a sample of the reflection
-		jsRegex := regexp.MustCompile(`(var\s+\w+\s*=\s*['"].*` + regexp.QuoteMeta(fuzzValue) + `.*['"])`)
-		matches := jsRegex.FindStringSubmatch(body)
-		if len(matches) > 0 {
-			context.Sample = matches[0]
-		}
+		// Extract a sample of the reflection with context
+		context.Sample = d.extractContextSample(body, fuzzValue, d.jsRegex)
 
+		// Cache and return
+		d.reflectionCache[cacheKey] = context
 		return context
 	}
 
-	if d.isInHTMLAttributeContext(body, fuzzValue) {
+	if !d.isCheckDisabled("html_attribute") && d.isInHTMLAttributeContext(body, fuzzValue) {
 		context.Type = "html_attribute"
 		context.IsDangerous = true
 		context.Location = "HTML attribute value"
 
 		// Extract a sample
-		attrRegex := regexp.MustCompile(`(<\w+[^>]+\w+\s*=\s*['"].*` + regexp.QuoteMeta(fuzzValue) + `.*['"][^>]*>)`)
-		matches := attrRegex.FindStringSubmatch(body)
-		if len(matches) > 0 {
-			context.Sample = matches[0]
-		}
+		context.Sample = d.extractContextSample(body, fuzzValue, d.htmlAttrRegex)
 
+		// Cache and return
+		d.reflectionCache[cacheKey] = context
 		return context
 	}
 
-	if d.isInHTMLTagContext(body, fuzzValue) {
+	if !d.isCheckDisabled("html_tag") && d.isInHTMLTagContext(body, fuzzValue) {
 		context.Type = "html_tag"
 		context.IsDangerous = true
 		context.Location = "HTML tag content"
 
+		// Extract special HTML tag context
 		if strings.Contains(fuzzValue, "<b/") {
 			tagValue := strings.TrimPrefix(fuzzValue, "<b/")
 			tagRegex := regexp.MustCompile(`(<b>` + regexp.QuoteMeta(tagValue) + `</b>)`)
 			matches := tagRegex.FindStringSubmatch(body)
 			if len(matches) > 0 {
-				context.Sample = matches[0]
+				context.Sample = d.truncateSample(matches[0])
 			}
 		}
 
+		// Cache and return
+		d.reflectionCache[cacheKey] = context
 		return context
 	}
 
-	if d.isInDoubleQuoteContext(body, fuzzValue) {
+	if !d.isCheckDisabled("double_quote") && d.isInDoubleQuoteContext(body, fuzzValue) {
 		context.Type = "double_quote"
 		context.IsDangerous = true
 		context.Location = "Broken string quotes"
@@ -91,13 +144,15 @@ func (d *Detector) AnalyzeReflection(body, fuzzValue string) models.ReflectionCo
 		doubleQuoteRegex := regexp.MustCompile(`(["']admiralinjected["']{2})`)
 		matches := doubleQuoteRegex.FindStringSubmatch(body)
 		if len(matches) > 0 {
-			context.Sample = matches[0]
+			context.Sample = d.truncateSample(matches[0])
 		}
 
+		// Cache and return
+		d.reflectionCache[cacheKey] = context
 		return context
 	}
 
-	if d.isInSingleQuoteContext(body, fuzzValue) {
+	if !d.isCheckDisabled("single_quote") && d.isInSingleQuoteContext(body, fuzzValue) {
 		context.Type = "single_quote"
 		context.IsDangerous = true
 		context.Location = "Broken string quotes"
@@ -105,61 +160,81 @@ func (d *Detector) AnalyzeReflection(body, fuzzValue string) models.ReflectionCo
 		singleQuoteRegex := regexp.MustCompile(`(['"]admiralinjected['"]')`)
 		matches := singleQuoteRegex.FindStringSubmatch(body)
 		if len(matches) > 0 {
-			context.Sample = matches[0]
+			context.Sample = d.truncateSample(matches[0])
 		}
 
+		// Cache and return
+		d.reflectionCache[cacheKey] = context
 		return context
 	}
 
-	if d.isInTemplateLiteralContext(body, fuzzValue) {
+	if !d.isCheckDisabled("template_literal") && d.isInTemplateLiteralContext(body, fuzzValue) {
 		context.Type = "template_literal"
 		context.IsDangerous = true
 		context.Location = "JavaScript template literal"
 
-		templateRegex := regexp.MustCompile("(`.*" + regexp.QuoteMeta(fuzzValue) + ".*`)")
-		matches := templateRegex.FindStringSubmatch(body)
-		if len(matches) > 0 {
-			context.Sample = matches[0]
-		}
+		context.Sample = d.extractContextSample(body, fuzzValue, d.templateRegex)
 
+		// Cache and return
+		d.reflectionCache[cacheKey] = context
 		return context
 	}
 
-	if d.isInInputValueContext(body, fuzzValue) {
+	if !d.isCheckDisabled("input_value") && d.isInInputValueContext(body, fuzzValue) {
 		context.Type = "input_value"
 		context.IsDangerous = true
 		context.Location = "Input value attribute"
 
-		inputRegex := regexp.MustCompile(`(<input[^>]+value\s*=\s*['"].*` + regexp.QuoteMeta(fuzzValue) + `.*['"][^>]*>)`)
-		matches := inputRegex.FindStringSubmatch(body)
-		if len(matches) > 0 {
-			context.Sample = matches[0]
-		}
+		context.Sample = d.extractContextSample(body, fuzzValue, d.inputRegex)
 
+		// Cache and return
+		d.reflectionCache[cacheKey] = context
 		return context
 	}
 
 	// Default case - reflection exists but is not in a dangerous context
-	bodyRegex := regexp.MustCompile(`(.{0,20}` + regexp.QuoteMeta(fuzzValue) + `.{0,20})`)
-	matches := bodyRegex.FindStringSubmatch(body)
-	if len(matches) > 0 {
-		context.Sample = strings.TrimSpace(matches[0])
+	// Extract surrounding context for the reflection
+	index := strings.Index(body, fuzzValue)
+	if index > 0 {
+		start := max(0, index-d.options.ContextSearchDepth)
+		end := min(len(body), index+len(fuzzValue)+d.options.ContextSearchDepth)
+		context.Sample = d.truncateSample(body[start:end])
 	}
 
+	// Cache and return
+	d.reflectionCache[cacheKey] = context
 	return context
 }
 
 // Helper methods to check different contexts
 
 func (d *Detector) isInJavaScriptContext(body, fuzzValue string) bool {
+	// Regular expression check
 	jsVarPattern := `var\s+\w+\s*=\s*['"].*` + regexp.QuoteMeta(fuzzValue) + `.*['"]`
 	jsVarRegex := regexp.MustCompile(jsVarPattern)
+
+	// Additional checks for JavaScript context based on sensitivity
+	if d.options.Sensitivity > 7 {
+		// More aggressive checks for higher sensitivity
+		jsObjPattern := `[{,]\s*["'][\w-]+["']\s*:\s*["'].*` + regexp.QuoteMeta(fuzzValue) + `.*["']`
+		jsObjRegex := regexp.MustCompile(jsObjPattern)
+		return jsVarRegex.MatchString(body) || jsObjRegex.MatchString(body)
+	}
+
 	return jsVarRegex.MatchString(body)
 }
 
 func (d *Detector) isInHTMLAttributeContext(body, fuzzValue string) bool {
 	attrPattern := `<\w+[^>]+\w+\s*=\s*['"].*` + regexp.QuoteMeta(fuzzValue) + `.*['"][^>]*>`
 	attrRegex := regexp.MustCompile(attrPattern)
+
+	// Check for additional event handlers if sensitivity is high
+	if d.options.Sensitivity > 6 {
+		eventPattern := `<\w+[^>]+on\w+\s*=\s*['"].*` + regexp.QuoteMeta(fuzzValue) + `.*['"][^>]*>`
+		eventRegex := regexp.MustCompile(eventPattern)
+		return attrRegex.MatchString(body) || eventRegex.MatchString(body)
+	}
+
 	return attrRegex.MatchString(body)
 }
 
@@ -199,4 +274,104 @@ func (d *Detector) isInInputValueContext(body, fuzzValue string) bool {
 	pattern := `<input[^>]+value\s*=\s*['"].*` + regexp.QuoteMeta(fuzzValue) + `.*['"][^>]*>`
 	inputRegex := regexp.MustCompile(pattern)
 	return inputRegex.MatchString(body)
+}
+
+// Helper methods
+
+func (d *Detector) isCheckDisabled(checkName string) bool {
+	return d.options.DisabledChecks[checkName]
+}
+
+func (d *Detector) truncateSample(sample string) string {
+	if len(sample) > d.options.MaxSampleLength {
+		halfLength := d.options.MaxSampleLength / 2
+		return sample[:halfLength] + "..." + sample[len(sample)-halfLength:]
+	}
+	return sample
+}
+
+func (d *Detector) extractContextSample(body, fuzzValue string, regex *regexp.Regexp) string {
+	matches := regex.FindStringSubmatch(body)
+	if len(matches) > 0 {
+		return d.truncateSample(matches[0])
+	}
+
+	// Fallback: extract surrounding context
+	index := strings.Index(body, fuzzValue)
+	if index > 0 {
+		start := max(0, index-d.options.ContextSearchDepth)
+		end := min(len(body), index+len(fuzzValue)+d.options.ContextSearchDepth)
+		return d.truncateSample(body[start:end])
+	}
+
+	return ""
+}
+
+// AddCustomPattern adds a custom regex pattern for detection
+func (d *Detector) AddCustomPattern(name, pattern string) {
+	d.options.CustomPatterns[name] = pattern
+}
+
+// DisableCheck disables a specific vulnerability check
+func (d *Detector) DisableCheck(checkName string) {
+	d.options.DisabledChecks[checkName] = true
+}
+
+// EnableCheck enables a specific vulnerability check
+func (d *Detector) EnableCheck(checkName string) {
+	delete(d.options.DisabledChecks, checkName)
+}
+
+// SetSensitivity sets the detection sensitivity (1-10)
+func (d *Detector) SetSensitivity(level int) {
+	if level < 1 {
+		level = 1
+	} else if level > 10 {
+		level = 10
+	}
+	d.options.Sensitivity = level
+}
+
+// CheckCustomPatterns checks for custom defined patterns
+func (d *Detector) CheckCustomPatterns(body, fuzzValue string) (bool, string, string) {
+	for name, pattern := range d.options.CustomPatterns {
+		regex := regexp.MustCompile(strings.ReplaceAll(pattern, "FUZZ", regexp.QuoteMeta(fuzzValue)))
+		if regex.MatchString(body) {
+			matches := regex.FindStringSubmatch(body)
+			if len(matches) > 0 {
+				return true, name, d.truncateSample(matches[0])
+			}
+			return true, name, ""
+		}
+	}
+	return false, "", ""
+}
+
+// ClearCache clears the reflection analysis cache
+func (d *Detector) ClearCache() {
+	d.reflectionCache = make(map[string]models.ReflectionContext)
+}
+
+// Helper functions
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func max(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// Simple hash calculation for cache key
+func calculateBodyHash(body string) string {
+	if len(body) < 100 {
+		return body
+	}
+	// Take samples from the beginning, middle and end
+	return body[:30] + body[len(body)/2-15:len(body)/2+15] + body[len(body)-30:]
 }

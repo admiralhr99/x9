@@ -80,9 +80,15 @@ func (e *HTMLExtractor) extractFromForms(html, sourceURL string) []models.Parame
 				isHidden = true
 			}
 
+			// Fix: use a variable instead of ternary operator which doesn't exist in Go
+			paramType := "normal"
+			if isHidden {
+				paramType = "hidden"
+			}
+
 			param := models.ParameterInfo{
 				Name:       match[1],
-				Type:       isHidden ? "hidden" : "normal",
+				Type:       paramType,
 				SourceURL:  sourceURL,
 				SourceType: "form",
 			}
