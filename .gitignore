@@ -28,3 +28,4 @@ cmd/.DS_Store
 internal/.DS_Store
 pkg/.DS_Store
 *.txt
+*.swp
