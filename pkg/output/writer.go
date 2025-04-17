@@ -20,7 +20,7 @@ type Writer interface {
 type Format string
 
 const (
-	// FormatURL outputs URLs only
+	// FormatURL outputs URLs with type and parameter information
 	FormatURL Format = "url"
 
 	// FormatJSON outputs JSON
@@ -28,6 +28,9 @@ const (
 
 	// FormatNuclei outputs in Nuclei compatible format
 	FormatNuclei Format = "nuclei"
+
+	// FormatRaw outputs only raw URLs without any additional information
+	FormatRaw Format = "raw"
 )
 
 // FileWriter writes results to a file and/or console
@@ -94,6 +97,10 @@ func (w *FileWriter) Write(result models.FuzzResult) {
 		// Format suitable for Nuclei input
 		output = result.URL
 
+	case FormatRaw:
+		// Just the raw URL, nothing else
+		output = result.URL
+
 	default:
 		// Default URL output with parameter info
 		switch result.Type {
@@ -119,39 +126,45 @@ func (w *FileWriter) Write(result models.FuzzResult) {
 	}
 
 	// Write to console based on result type and verbosity
-	switch result.Type {
-	case "dangerous":
-		w.stats.dangerous++
-		if result.StatusCode != 0 {
-			gologger.Warning().Msgf("Type: vulnerable, Param: %s, Context: %s, Status: %d, URL: %s",
-				result.Parameter, result.ReflectionType, result.StatusCode, result.URL)
-		} else {
-			gologger.Warning().Msgf("Type: vulnerable, Param: %s, Context: %s, URL: %s",
-				result.Parameter, result.ReflectionType, result.URL)
-		}
-	case "reflected":
-		w.stats.reflected++
-		if result.StatusCode != 0 {
-			gologger.Info().Msgf("Type: reflected, Param: %s, Context: %s, Status: %d, URL: %s",
-				result.Parameter, result.ReflectionType, result.StatusCode, result.URL)
-		} else {
-			gologger.Info().Msgf("Type: reflected, Param: %s, Context: %s, URL: %s",
-				result.Parameter, result.ReflectionType, result.URL)
-		}
-	default:
-		if w.verbose {
+	// Skip console output for raw format unless verbose is enabled
+	if w.format != FormatRaw || w.verbose {
+		switch result.Type {
+		case "dangerous":
+			w.stats.dangerous++
 			if result.StatusCode != 0 {
-				gologger.Debug().Msgf("Type: %s, Param: %s, Status: %d, URL: %s",
-					result.Type, result.Parameter, result.StatusCode, result.URL)
+				gologger.Warning().Msgf("Type: vulnerable, Param: %s, Context: %s, Status: %d, URL: %s",
+					result.Parameter, result.ReflectionType, result.StatusCode, result.URL)
 			} else {
-				gologger.Debug().Msgf("Type: %s, Param: %s, URL: %s",
-					result.Type, result.Parameter, result.URL)
+				gologger.Warning().Msgf("Type: vulnerable, Param: %s, Context: %s, URL: %s",
+					result.Parameter, result.ReflectionType, result.URL)
+			}
+		case "reflected":
+			w.stats.reflected++
+			if result.StatusCode != 0 {
+				gologger.Info().Msgf("Type: reflected, Param: %s, Context: %s, Status: %d, URL: %s",
+					result.Parameter, result.ReflectionType, result.StatusCode, result.URL)
+			} else {
+				gologger.Info().Msgf("Type: reflected, Param: %s, Context: %s, URL: %s",
+					result.Parameter, result.ReflectionType, result.URL)
+			}
+		default:
+			if w.verbose {
+				if result.StatusCode != 0 {
+					gologger.Debug().Msgf("Type: %s, Param: %s, Status: %d, URL: %s",
+						result.Type, result.Parameter, result.StatusCode, result.URL)
+				} else {
+					gologger.Debug().Msgf("Type: %s, Param: %s, URL: %s",
+						result.Type, result.Parameter, result.URL)
+				}
 			}
 		}
 	}
 
-	// Write to file if specified
-	if w.file != nil {
+	// In raw format, only output to console if no file is specified
+	if w.format == FormatRaw && w.file == nil {
+		fmt.Println(output)
+	} else if w.file != nil {
+		// Write to file if specified
 		fmt.Fprintln(w.file, output)
 	}
 }
@@ -161,8 +174,8 @@ func (w *FileWriter) Close() {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
 
-	// Print summary if not in silent mode
-	if w.verbose || w.stats.dangerous > 0 || w.stats.reflected > 0 {
+	// Print summary if not in silent mode and not in raw mode
+	if (w.verbose || w.stats.dangerous > 0 || w.stats.reflected > 0) && w.format != FormatRaw {
 		gologger.Info().Msgf("Output Summary: %d total URLs processed", w.stats.total)
 
 		if w.stats.dangerous > 0 {
@@ -177,7 +190,7 @@ func (w *FileWriter) Close() {
 	if w.file != nil {
 		if err := w.file.Close(); err != nil {
 			gologger.Error().Msgf("Error closing output file: %s", err)
-		} else if w.stats.total > 0 {
+		} else if w.stats.total > 0 && w.format != FormatRaw {
 			gologger.Info().Msgf("Results saved to %s", w.file.Name())
 		}
 	}
@@ -186,6 +199,7 @@ func (w *FileWriter) Close() {
 // ConsoleWriter writes results to the console only
 type ConsoleWriter struct {
 	verbose bool
+	format  Format
 	mutex   sync.Mutex
 	stats   struct {
 		dangerous int
@@ -198,7 +212,15 @@ type ConsoleWriter struct {
 func NewConsoleWriter(verbose bool) *ConsoleWriter {
 	return &ConsoleWriter{
 		verbose: verbose,
+		format:  FormatURL, // Default format
 	}
+}
+
+// SetFormat sets the output format
+func (w *ConsoleWriter) SetFormat(format Format) {
+	w.mutex.Lock()
+	w.format = format
+	w.mutex.Unlock()
 }
 
 // Write writes a result to the console
@@ -207,6 +229,12 @@ func (w *ConsoleWriter) Write(result models.FuzzResult) {
 	defer w.mutex.Unlock()
 
 	w.stats.total++
+
+	// For raw format, just print the URL and return
+	if w.format == FormatRaw {
+		fmt.Println(result.URL)
+		return
+	}
 
 	switch result.Type {
 	case "dangerous":
@@ -245,8 +273,8 @@ func (w *ConsoleWriter) Close() {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
 
-	// Print summary if not in silent mode
-	if w.verbose || w.stats.dangerous > 0 || w.stats.reflected > 0 {
+	// Print summary if not in silent mode and not in raw mode
+	if (w.verbose || w.stats.dangerous > 0 || w.stats.reflected > 0) && w.format != FormatRaw {
 		gologger.Info().Msgf("Output Summary: %d total URLs processed", w.stats.total)
 
 		if w.stats.dangerous > 0 {

@@ -36,6 +36,7 @@ type Config struct {
 	// Output options
 	OutputFile             string
 	OutputFormat           string
+	RawOutput              bool
 	Verbose                bool
 	IncludeOriginalUrls    bool
 	Silent                 bool
@@ -99,6 +100,7 @@ func Parse() (*Config, error) {
 	flagSet.CreateGroup("output", "Output",
 		flagSet.StringVarP(&config.OutputFile, "output", "o", "", "Output file to save results"),
 		flagSet.StringVarP(&config.OutputFormat, "format", "fmt", "url", "Output format: url, json, nuclei"),
+		flagSet.BoolVarP(&config.RawOutput, "raw", "R", false, "Output only raw URLs (for direct piping to nuclei)"),
 		flagSet.BoolVarP(&config.Verbose, "verbose", "V", false, "Verbose output"),
 		flagSet.BoolVarP(&config.IncludeOriginalUrls, "include-original", "io", false, "Include original URLs in output"),
 		flagSet.BoolVarP(&config.Silent, "silent", "s", false, "Silent mode, only output results"),
@@ -167,6 +169,7 @@ func (c *Config) String() string {
 	result += "  Output:\n"
 	result += "    Output File: " + valueOrNone(c.OutputFile) + "\n"
 	result += "    Format: " + c.OutputFormat + "\n"
+	result += "    Raw Output: " + boolToString(c.RawOutput) + "\n"
 	result += "    Verbose: " + boolToString(c.Verbose) + "\n"
 	result += "    Silent: " + boolToString(c.Silent) + "\n"
 

@@ -36,6 +36,17 @@ func main() {
 		return
 	}
 
+	// Handle raw output format
+	if cfg.RawOutput {
+		// If raw output is selected, set the appropriate format
+		cfg.OutputFormat = "raw"
+
+		// When raw output is used, silence is implied unless verbose is explicitly set
+		if !cfg.Verbose {
+			cfg.Silent = true
+		}
+	}
+
 	// Adjust logging level based on config
 	if cfg.Silent {
 		gologger.DefaultLogger.SetMaxLevel(levels.LevelSilent)
@@ -81,9 +92,19 @@ func main() {
 		}
 		defer fileWriter.Close()
 		writer = fileWriter
-		gologger.Info().Msgf("Writing output to %s", cfg.OutputFile)
+
+		if !cfg.Silent && cfg.OutputFormat != "raw" {
+			gologger.Info().Msgf("Writing output to %s", cfg.OutputFile)
+		}
 	} else {
-		writer = output.NewConsoleWriter(cfg.Verbose)
+		consoleWriter := output.NewConsoleWriter(cfg.Verbose)
+
+		// Set format for console writer if using raw output
+		if cfg.OutputFormat == "raw" {
+			consoleWriter.SetFormat(output.Format(cfg.OutputFormat))
+		}
+
+		writer = consoleWriter
 	}
 
 	// Initialize HTTP client
@@ -105,9 +126,9 @@ func main() {
 	// Load parameters if provided
 	var parameters []string
 	if cfg.ParametersFile != "" {
-		gologger.Info().Msgf("Loading parameters from %s", cfg.ParametersFile)
+		gologger.Debug().Msgf("Loading parameters from %s", cfg.ParametersFile)
 		parameters = loadParameters(cfg.ParametersFile)
-		gologger.Info().Msgf("Loaded %d parameters", len(parameters))
+		gologger.Debug().Msgf("Loaded %d parameters", len(parameters))
 	}
 
 	// Initialize statistics
@@ -129,21 +150,21 @@ func main() {
 	fuzz := fuzzer.New(httpClient, writer, fuzzOptions, stats)
 
 	// Print banner
-	if !cfg.Silent {
+	if !cfg.Silent && cfg.OutputFormat != "raw" {
 		printBanner()
 	}
 
 	// Print configuration summary
-	if cfg.Verbose {
+	if cfg.Verbose && cfg.OutputFormat != "raw" {
 		printConfig(cfg)
 	}
 
 	// Process URLs
 	var urls []string
 	if cfg.UrlList != "" {
-		gologger.Info().Msgf("Loading URLs from %s", cfg.UrlList)
+		gologger.Debug().Msgf("Loading URLs from %s", cfg.UrlList)
 		urls = loadUrls(cfg.UrlList)
-		gologger.Info().Msgf("Loaded %d URLs", len(urls))
+		gologger.Debug().Msgf("Loaded %d URLs", len(urls))
 	}
 
 	stats.TotalURLs = len(urls)
@@ -152,14 +173,14 @@ func main() {
 	startTime := time.Now()
 
 	// Run fuzzing
-	gologger.Info().Msg("Starting fuzzing process...")
+	gologger.Debug().Msg("Starting fuzzing process...")
 	fuzz.FuzzURLs(urls, parameters, cfg.IncludeOriginalUrls)
 
 	// Calculate total duration
 	duration := time.Since(startTime)
 
-	// Print final statistics
-	if !cfg.Silent {
+	// Print final statistics (skip for raw output)
+	if !cfg.Silent && cfg.OutputFormat != "raw" {
 		gologger.Info().Msgf("=== X9 Fuzzing Complete ===")
 		gologger.Info().Msgf("Total URLs processed: %d", stats.ProcessedURLs)
 		gologger.Info().Msgf("Unique domains scanned: %d", stats.GetUniqueDomainsCount())
