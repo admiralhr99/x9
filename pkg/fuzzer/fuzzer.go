@@ -83,6 +83,15 @@ func (f *Fuzzer) FuzzURL(urlStr string, parameters []string, includeOriginal boo
 		return err
 	}
 
+	// Add trailing slash to path if it's missing and there's no query string yet
+	// This ensures proper URL formatting for sites that expect a trailing slash
+	if !strings.HasSuffix(parsedURL.Path, "/") && parsedURL.RawQuery == "" {
+		parsedURL.Path += "/"
+		// Update the URL string with the normalized path
+		urlStr = parsedURL.String()
+		gologger.Debug().Msgf("Added trailing slash to URL: %s", urlStr)
+	}
+
 	// Track unique domain
 	f.stats.AddUniqueDomain(parsedURL.Hostname())
 
