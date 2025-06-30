@@ -1,0 +1,196 @@
+package config
+
+import (
+	"github.com/projectdiscovery/goflags"
+	"github.com/projectdiscovery/gologger"
+	"github.com/projectdiscovery/gologger/levels"
+)
+
+// Config stores the application configuration
+type Config struct {
+	// Input options
+	UrlList        string
+	ParametersFile string
+
+	// Fuzzing options
+	FuzzValues           string
+	GenerationStrategy   string
+	ValueStrategy        string
+	VerifyInjection      bool
+	ExtractParams        bool
+	MaxDepth             int
+	SmartInjection       bool
+	ParamTypes           string
+	DetectionSensitivity int
+
+	// HTTP options
+	Concurrency     int
+	RequestTimeout  int
+	FollowRedirects bool
+	SkipSSLVerify   bool
+	Proxy           string
+	Headers         string
+	Cookies         string
+	UserAgent       string
+
+	// Output options
+	OutputFile             string
+	OutputFormat           string
+	RawOutput              bool
+	Verbose                bool
+	IncludeOriginalUrls    bool
+	Silent                 bool
+	GenerateNucleiTemplate bool
+	NoProgress             bool
+	StatsOnly              bool
+
+	// Advanced options
+	DisabledChecks    goflags.StringSlice
+	CustomPatterns    string
+	MaxSampleLength   int
+	IgnoreDuplicates  bool
+	RateLimit         int
+	RetryCount        int
+	RetryWaitTime     int
+	FilterStatusCodes string
+}
+
+// Parse parses command line flags and returns a Config
+func Parse() (*Config, error) {
+	config := &Config{}
+	flagSet := goflags.NewFlagSet()
+	flagSet.SetDescription("X9 - Parameter Fuzzing Tool for Bug Bounty Hunters")
+
+	// Input options
+	flagSet.CreateGroup("input", "Input",
+		flagSet.StringVarP(&config.UrlList, "list", "l", "", "File containing list of URLs or use - for stdin"),
+		flagSet.StringVarP(&config.ParametersFile, "params", "p", "", "File containing list of parameters to test"),
+	)
+
+	// Fuzzing options
+	flagSet.CreateGroup("fuzzing", "Fuzzing",
+		flagSet.StringVarP(&config.FuzzValues, "values", "v", `<b/admiralinjected,"admiralinjected",'admiralinjected'`, "Fuzz values separated by comma"),
+		flagSet.StringVarP(&config.GenerationStrategy, "gen-strategy", "gs", "combine", "Generation strategy: combine, replace, add"),
+		flagSet.StringVarP(&config.ValueStrategy, "val-strategy", "vs", "suffix", "Value strategy: suffix, prefix, replace"),
+		flagSet.BoolVarP(&config.VerifyInjection, "verify", "vf", false, "Verify successful injections"),
+		flagSet.BoolVarP(&config.ExtractParams, "extract", "e", false, "Extract parameters from URLs and HTML forms"),
+		flagSet.IntVarP(&config.MaxDepth, "depth", "d", 1, "Maximum crawl depth for parameter discovery"),
+		flagSet.BoolVarP(&config.SmartInjection, "smart", "sm", false, "Use smart injection techniques based on parameter type"),
+		flagSet.StringVarP(&config.ParamTypes, "param-types", "pt", "all", "Parameter types to test: hidden, reusable, normal, all"),
+		flagSet.IntVarP(&config.DetectionSensitivity, "sensitivity", "sens", 5, "Detection sensitivity (1-10)"),
+	)
+
+	// HTTP options
+	flagSet.CreateGroup("http", "HTTP Options",
+		flagSet.IntVarP(&config.Concurrency, "concurrency", "c", 10, "Number of concurrent requests"),
+		flagSet.IntVarP(&config.RequestTimeout, "timeout", "t", 10, "Request timeout in seconds"),
+		flagSet.BoolVarP(&config.FollowRedirects, "follow-redirects", "f", true, "Follow redirects"),
+		flagSet.BoolVarP(&config.SkipSSLVerify, "insecure", "k", true, "Skip SSL certificate verification"),
+		flagSet.StringVarP(&config.Proxy, "proxy", "x", "", "Proxy URL (e.g., http://127.0.0.1:8080)"),
+		flagSet.StringVarP(&config.Headers, "headers", "H", "", "Custom headers as key:value separated by comma"),
+		flagSet.StringVarP(&config.Cookies, "cookies", "C", "", "Cookies as key=value separated by semicolon"),
+		flagSet.StringVarP(&config.UserAgent, "user-agent", "ua", "", "Custom User-Agent string"),
+		flagSet.IntVarP(&config.RateLimit, "rate-limit", "rl", 0, "Maximum requests per second (0 for unlimited)"),
+		flagSet.IntVarP(&config.RetryCount, "retry", "r", 1, "Number of times to retry failed requests"),
+		flagSet.IntVarP(&config.RetryWaitTime, "retry-wait", "rw", 2, "Seconds to wait between retries"),
+		flagSet.StringVarP(&config.FilterStatusCodes, "filter-status", "fs", "", "Filter results by status codes (e.g., 200,301-399)"),
+	)
+
+	// Output options
+	flagSet.CreateGroup("output", "Output",
+		flagSet.StringVarP(&config.OutputFile, "output", "o", "", "Output file to save results"),
+		flagSet.StringVarP(&config.OutputFormat, "format", "fmt", "url", "Output format: url, json, nuclei"),
+		flagSet.BoolVarP(&config.RawOutput, "raw", "R", false, "Output only raw URLs (for direct piping to nuclei)"),
+		flagSet.BoolVarP(&config.Verbose, "verbose", "V", false, "Verbose output"),
+		flagSet.BoolVarP(&config.IncludeOriginalUrls, "include-original", "io", false, "Include original URLs in output"),
+		flagSet.BoolVarP(&config.Silent, "silent", "s", false, "Silent mode, only output results"),
+		flagSet.BoolVarP(&config.GenerateNucleiTemplate, "nuclei-template", "nt", false, "Generate Nuclei template for verification"),
+		flagSet.BoolVarP(&config.NoProgress, "no-progress", "np", false, "Disable progress reporting"),
+		flagSet.BoolVarP(&config.StatsOnly, "stats-only", "so", false, "Only show statistics, no detailed output"),
+	)
+
+	// Create a default empty StringSlice for disabled checks
+	var defaultDisabledChecks goflags.StringSlice
+
+	// Advanced options - add empty Options{} as the last parameter
+	flagSet.CreateGroup("advanced", "Advanced Options",
+		flagSet.StringSliceVarP(&config.DisabledChecks, "disable-checks", "dc", defaultDisabledChecks, "Disable specific checks (e.g., template_literal,input_value)", goflags.Options{}),
+		flagSet.StringVarP(&config.CustomPatterns, "custom-patterns", "cp", "", "File containing custom detection patterns"),
+		flagSet.IntVarP(&config.MaxSampleLength, "max-sample", "ms", 100, "Maximum length of reflection samples in output"),
+		flagSet.BoolVarP(&config.IgnoreDuplicates, "ignore-duplicates", "id", true, "Ignore duplicate URLs in results"),
+	)
+
+	// Parse the flags
+	if err := flagSet.Parse(); err != nil {
+		return nil, err
+	}
+
+	// Configure logging based on verbosity
+	if config.Silent {
+		gologger.DefaultLogger.SetMaxLevel(levels.LevelSilent)
+	} else if config.Verbose {
+		gologger.DefaultLogger.SetMaxLevel(levels.LevelVerbose)
+	} else {
+		gologger.DefaultLogger.SetMaxLevel(levels.LevelInfo)
+	}
+
+	return config, nil
+}
+
+// String returns a string representation of the config
+func (c *Config) String() string {
+	result := "Configuration:\n"
+
+	// Input
+	result += "  Input:\n"
+	result += "    URL List: " + valueOrNone(c.UrlList) + "\n"
+	result += "    Parameters File: " + valueOrNone(c.ParametersFile) + "\n"
+
+	// Fuzzing
+	result += "  Fuzzing:\n"
+	result += "    Fuzz Values: " + valueOrNone(c.FuzzValues) + "\n"
+	result += "    Generation Strategy: " + c.GenerationStrategy + "\n"
+	result += "    Value Strategy: " + c.ValueStrategy + "\n"
+	result += "    Verify Injection: " + boolToString(c.VerifyInjection) + "\n"
+	result += "    Extract Parameters: " + boolToString(c.ExtractParams) + "\n"
+	result += "    Smart Injection: " + boolToString(c.SmartInjection) + "\n"
+	result += "    Parameter Types: " + c.ParamTypes + "\n"
+	result += "    Detection Sensitivity: " + intToString(c.DetectionSensitivity) + "\n"
+
+	// HTTP
+	result += "  HTTP Options:\n"
+	result += "    Concurrency: " + intToString(c.Concurrency) + "\n"
+	result += "    Timeout: " + intToString(c.RequestTimeout) + " seconds\n"
+	result += "    Follow Redirects: " + boolToString(c.FollowRedirects) + "\n"
+	result += "    Skip SSL Verify: " + boolToString(c.SkipSSLVerify) + "\n"
+	result += "    Proxy: " + valueOrNone(c.Proxy) + "\n"
+
+	// Output
+	result += "  Output:\n"
+	result += "    Output File: " + valueOrNone(c.OutputFile) + "\n"
+	result += "    Format: " + c.OutputFormat + "\n"
+	result += "    Raw Output: " + boolToString(c.RawOutput) + "\n"
+	result += "    Verbose: " + boolToString(c.Verbose) + "\n"
+	result += "    Silent: " + boolToString(c.Silent) + "\n"
+
+	return result
+}
+
+// Helper functions
+func valueOrNone(s string) string {
+	if s == "" {
+		return "None"
+	}
+	return s
+}
+
+func boolToString(b bool) string {
+	if b {
+		return "Yes"
+	}
+	return "No"
+}
+
+func intToString(i int) string {
+	return string(rune(i + '0'))
+}
