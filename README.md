@@ -47,6 +47,15 @@ x9 -l urls.txt -e -p parameters.txt -v '<b/admiralinjected' -gs combine -vs suff
 # Verify injections
 x9 -l urls.txt -p parameters.txt -v '<b/admiralinjected' -gs combine -vs suffix -vf
 
+# Inject into the POST body, a JSON field, or a header instead of the query
+x9 -l urls.txt -p params.txt -vf -ip body
+x9 -l urls.txt -p params.txt -vf -ip json
+x9 -l urls.txt -p params.txt -vf -ip header
+
+# Diff detection: also flag parameters that change the response (status or
+# length) without reflecting — catches hidden params like debug=1, admin=1
+x9 -l urls.txt -p params.txt -vf -diff
+
 # Generate Nuclei templates
 x9 -nt
 ```
@@ -67,6 +76,10 @@ x9 -nt
 - `-sm, --smart`: Use smart injection techniques based on parameter type
 - `-pt, --param-types`: Parameter types to test: hidden, reusable, normal, all (default: all)
 - `-sens, --sensitivity`: Detection sensitivity (1-10) (default: 5)
+- `-ip, --inject-point`: Where to inject the payload: `query` (default), `body`, `json`, `header`
+- `-X, --method`: HTTP method override (default: GET for query/header, POST for body/json)
+- `-diff, --diff-detect`: Flag parameters that change the response (status or length) even without reflection
+- `-lr, --learn-requests`: Baseline learning requests per URL for `-diff` (default: 6)
 
 #### Configuration Options
 - `-c, --concurrency`: Number of concurrent requests (default: 10)

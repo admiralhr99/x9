@@ -9,6 +9,19 @@ type FuzzResult struct {
 	ReflectionType string `json:"reflection_type,omitempty"`
 	StatusCode     int    `json:"status_code,omitempty"`
 	ResponseSize   int    `json:"response_size,omitempty"`
+
+	// How the request was sent. Empty Method means a GET with the payload in
+	// the query string (the default); these describe body/header injection.
+	Method       string            `json:"method,omitempty"`
+	Body         string            `json:"body,omitempty"`
+	ContentType  string            `json:"content_type,omitempty"`
+	InjectHeader string            `json:"inject_header,omitempty"`
+	ExtraHeaders map[string]string `json:"-"`
+	// InjectPoint is query, body, json or header.
+	InjectPoint string `json:"inject_point,omitempty"`
+	// DiffReason explains why diff detection flagged this request (e.g.
+	// "status 200->500" or "length 1200 outside [900,1000]").
+	DiffReason string `json:"diff_reason,omitempty"`
 }
 
 // ReflectionContext contains information about where and how a value was reflected

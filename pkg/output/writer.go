@@ -72,8 +72,10 @@ func (w *FileWriter) Write(result models.FuzzResult) {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
 
-	// Skip duplicates if they have the same URL (can be configured to allow duplicates with different parameters)
-	key := result.URL
+	// Skip duplicates. Query injections differ by URL; body/header/json
+	// injections share a URL, so the key also covers the injection point,
+	// parameter, body and header.
+	key := dedupeKey(result)
 	if w.uniqueResults[key] {
 		return
 	}
@@ -116,6 +118,8 @@ func (w *FileWriter) Write(result models.FuzzResult) {
 			} else {
 				output = fmt.Sprintf("[REFLECTED] [%s] %s", result.Parameter, result.URL)
 			}
+		case "reacted":
+			output = fmt.Sprintf("[REACTED] [%s] [%s] [%s] %s", result.Parameter, injectPointOrQuery(result.InjectPoint), result.DiffReason, result.URL)
 		default:
 			if result.Parameter != "" {
 				output = fmt.Sprintf("[%s] [%s] %s", result.Type, result.Parameter, result.URL)
@@ -255,6 +259,9 @@ func (w *ConsoleWriter) Write(result models.FuzzResult) {
 			gologger.Info().Msgf("Type: reflected, Param: %s, Context: %s, URL: %s",
 				result.Parameter, result.ReflectionType, result.URL)
 		}
+	case "reacted":
+		gologger.Warning().Msgf("Type: reacted, Param: %s, Point: %s, Status: %d, %s, URL: %s",
+			result.Parameter, injectPointOrQuery(result.InjectPoint), result.StatusCode, result.DiffReason, result.URL)
 	default:
 		if w.verbose {
 			if result.StatusCode != 0 {
@@ -285,4 +292,23 @@ func (w *ConsoleWriter) Close() {
 			gologger.Info().Msgf("Found %d parameters with reflections", w.stats.reflected)
 		}
 	}
+}
+
+// dedupeKey distinguishes results. For query injection (the default) the URL
+// already encodes the parameter, so the URL alone is the key; for body, json
+// and header injection the URL is shared, so the point, parameter, body and
+// header are added.
+func dedupeKey(r models.FuzzResult) string {
+	if r.InjectPoint == "" || r.InjectPoint == "query" {
+		return r.URL
+	}
+	return r.URL + "|" + r.InjectPoint + "|" + r.Parameter + "|" + r.Body + "|" + r.InjectHeader
+}
+
+// injectPointOrQuery returns the injection point, defaulting to "query".
+func injectPointOrQuery(p string) string {
+	if p == "" {
+		return "query"
+	}
+	return p
 }

@@ -8,6 +8,7 @@ type Stats struct {
 	ProcessedURLs    int
 	VulnerableURLs   int
 	ReflectedURLs    int
+	ReactedURLs      int
 	TotalInjections  int
 	UniqueParameters map[string]bool
 	UniqueDomains    map[string]bool
@@ -45,6 +46,14 @@ func (s *Stats) IncrementReflectedURLs() {
 	s.Mutex.Lock()
 	defer s.Mutex.Unlock()
 	s.ReflectedURLs++
+}
+
+// IncrementReactedURLs increments the count of parameters that changed the
+// response without reflecting (diff detection).
+func (s *Stats) IncrementReactedURLs() {
+	s.Mutex.Lock()
+	defer s.Mutex.Unlock()
+	s.ReactedURLs++
 }
 
 // IncrementTotalInjections increments the count of injections

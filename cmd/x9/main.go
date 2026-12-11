@@ -19,7 +19,7 @@ import (
 
 // Version information
 var (
-	version     = "2.0.0"
+	version     = "2.1.0"
 	buildTime   = "unknown"
 	buildNumber = "unknown"
 	commitHash  = "unknown"
@@ -53,6 +53,14 @@ func main() {
 	} else if cfg.Verbose {
 		gologger.DefaultLogger.SetMaxLevel(levels.LevelVerbose)
 		gologger.Verbose().Msgf("Verbose logging enabled")
+	}
+
+	// Validate injection point
+	switch cfg.InjectPoint {
+	case "", "query", "body", "json", "header":
+	default:
+		gologger.Fatal().Msgf("Invalid -inject-point %q (use query, body, json or header)", cfg.InjectPoint)
+		return
 	}
 
 	// Check for required arguments
@@ -146,6 +154,10 @@ func main() {
 		SmartInjection:       cfg.SmartInjection,
 		DetectionSensitivity: cfg.DetectionSensitivity,
 		ConcurrentScans:      cfg.Concurrency,
+		InjectPoint:          cfg.InjectPoint,
+		Method:               cfg.Method,
+		DiffDetect:           cfg.DiffDetect,
+		LearnRequests:        cfg.LearnRequests,
 	}
 	fuzz := fuzzer.New(httpClient, writer, fuzzOptions, stats)
 
@@ -195,6 +207,13 @@ func main() {
 		}
 
 		gologger.Info().Msgf("Parameters with reflections: %d", stats.ReflectedURLs)
+		if cfg.DiffDetect {
+			if stats.ReactedURLs > 0 {
+				gologger.Warning().Msgf("Parameters that changed the response (no reflection): %d", stats.ReactedURLs)
+			} else {
+				gologger.Info().Msgf("Parameters that changed the response (no reflection): %d", stats.ReactedURLs)
+			}
+		}
 		gologger.Info().Msgf("Time taken: %s", duration)
 		gologger.Info().Msg("Happy hunting!")
 	}

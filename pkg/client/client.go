@@ -84,37 +84,52 @@ func New(options Options) (*Client, error) {
 	}, nil
 }
 
-// Get performs a GET request to the given URL
+// Get performs a GET request to the given URL.
 func (c *Client) Get(urlStr string) (*http.Response, []byte, int, error) {
-	// Create request
-	req, err := http.NewRequest("GET", urlStr, nil)
+	return c.Do("GET", urlStr, "", "", nil)
+}
+
+// Do performs an HTTP request with an arbitrary method, body and extra headers.
+// A non-empty contentType sets the Content-Type header; extraHeaders override
+// the client defaults for this request only. It is used for body, JSON and
+// header injection points. body is sent as-is.
+func (c *Client) Do(method, urlStr, body, contentType string, extraHeaders map[string]string) (*http.Response, []byte, int, error) {
+	if method == "" {
+		method = "GET"
+	}
+	var bodyReader io.Reader
+	if body != "" {
+		bodyReader = strings.NewReader(body)
+	}
+	req, err := http.NewRequest(method, urlStr, bodyReader)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("error creating request: %w", err)
 	}
 
-	// Set headers
+	// Default headers first, then per-request overrides.
 	for key, value := range c.headers {
 		req.Header.Set(key, value)
 	}
-
-	// Set cookies if provided
 	if c.cookies != "" {
 		req.Header.Set("Cookie", c.cookies)
 	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	for key, value := range extraHeaders {
+		req.Header.Set(key, value)
+	}
 
-	// Make the request
 	resp, err := c.client.Do(req)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("error making request: %w", err)
 	}
 	defer resp.Body.Close()
 
-	// Read response body
 	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return resp, nil, resp.StatusCode, fmt.Errorf("error reading response: %w", err)
 	}
-
 	return resp, bodyBytes, resp.StatusCode, nil
 }
 

@@ -1,6 +1,8 @@
 package config
 
 import (
+	"strconv"
+
 	"github.com/projectdiscovery/goflags"
 	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/gologger/levels"
@@ -22,6 +24,10 @@ type Config struct {
 	SmartInjection       bool
 	ParamTypes           string
 	DetectionSensitivity int
+	InjectPoint          string
+	Method               string
+	DiffDetect           bool
+	LearnRequests        int
 
 	// HTTP options
 	Concurrency     int
@@ -78,6 +84,10 @@ func Parse() (*Config, error) {
 		flagSet.BoolVarP(&config.SmartInjection, "smart", "sm", false, "Use smart injection techniques based on parameter type"),
 		flagSet.StringVarP(&config.ParamTypes, "param-types", "pt", "all", "Parameter types to test: hidden, reusable, normal, all"),
 		flagSet.IntVarP(&config.DetectionSensitivity, "sensitivity", "sens", 5, "Detection sensitivity (1-10)"),
+		flagSet.StringVarP(&config.InjectPoint, "inject-point", "ip", "query", "Where to inject: query, body, json, header"),
+		flagSet.StringVarP(&config.Method, "method", "X", "", "HTTP method override (default GET for query/header, POST for body/json)"),
+		flagSet.BoolVarP(&config.DiffDetect, "diff-detect", "diff", false, "Flag params that change the response (status/length) even without reflection"),
+		flagSet.IntVarP(&config.LearnRequests, "learn-requests", "lr", 6, "Baseline learning requests per URL for -diff"),
 	)
 
 	// HTTP options
@@ -192,5 +202,5 @@ func boolToString(b bool) string {
 }
 
 func intToString(i int) string {
-	return string(rune(i + '0'))
+	return strconv.Itoa(i)
 }

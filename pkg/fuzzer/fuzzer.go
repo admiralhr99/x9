@@ -1,12 +1,15 @@
 package fuzzer
 
 import (
+	"math/rand"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/admiralhr99/x9/internal/models"
+	"github.com/admiralhr99/x9/pkg/baseline"
 	"github.com/admiralhr99/x9/pkg/client"
 	"github.com/admiralhr99/x9/pkg/detector"
 	"github.com/admiralhr99/x9/pkg/extractor"
@@ -23,8 +26,12 @@ type FuzzOptions struct {
 	ExtractParams        bool
 	ParamTypes           string
 	SmartInjection       bool
-	DetectionSensitivity int // 1-10 scale for detection sensitivity
-	ConcurrentScans      int // Number of concurrent scans
+	DetectionSensitivity int    // 1-10 scale for detection sensitivity
+	ConcurrentScans      int    // Number of concurrent scans
+	InjectPoint          string // query, body, json, header
+	Method               string // HTTP method override
+	DiffDetect           bool   // detect response changes without reflection
+	LearnRequests        int    // baseline learning requests per URL
 }
 
 // Fuzzer represents a parameter fuzzer
@@ -229,63 +236,129 @@ func (f *Fuzzer) FuzzURL(urlStr string, parameters []string, includeOriginal boo
 		paramsToFuzz = f.applySmartInjection(paramsToFuzz)
 	}
 
-	// Generate fuzzed URLs based on strategy
-	strategy := newStrategy(f.options.GenerationStrategy, f.options.ValueStrategy)
-	fuzzedURLs := strategy.GenerateFuzzedURLs(parsedURL, paramsToFuzz, f.options.FuzzValues)
+	// Generate fuzzed requests based on the injection point.
+	var fuzzedURLs []models.FuzzResult
+	switch f.options.InjectPoint {
+	case "", PointQuery:
+		strategy := newStrategy(f.options.GenerationStrategy, f.options.ValueStrategy)
+		fuzzedURLs = strategy.GenerateFuzzedURLs(parsedURL, paramsToFuzz, f.options.FuzzValues)
+	default:
+		fuzzedURLs = generateInjectionRequests(parsedURL, paramsToFuzz, f.options.FuzzValues,
+			f.options.InjectPoint, f.options.ValueStrategy, f.options.Method)
+	}
 
 	// Update injection count
 	f.stats.IncrementTotalInjections(len(fuzzedURLs))
 
-	// Process fuzzed URLs
+	// Learn a response baseline once per URL for diff detection.
+	var base *baseline.Baseline
+	if f.options.VerifyInjection && f.options.DiffDetect {
+		if b, err := f.learnBaseline(parsedURL); err != nil {
+			gologger.Debug().Msgf("Baseline learning failed for %s: %s", urlStr, err)
+		} else {
+			base = b
+		}
+	}
+
+	// Process fuzzed requests
 	for _, fuzzedURL := range fuzzedURLs {
-		if f.options.VerifyInjection {
-			// If verification is enabled, check if the injection was successful
-			_, body, statusCode, err := f.client.Get(fuzzedURL.URL)
-			if err != nil {
-				gologger.Debug().Msgf("Error making request to %s: %s", fuzzedURL.URL, err)
+		if !f.options.VerifyInjection {
+			fuzzedURL.Type = "fuzzed"
+			f.writer.Write(fuzzedURL)
+			continue
+		}
+
+		_, body, statusCode, err := f.sendFuzz(fuzzedURL)
+		if err != nil {
+			gologger.Debug().Msgf("Error making request to %s: %s", fuzzedURL.URL, err)
+			continue
+		}
+
+		// Check for reflection first.
+		reflected, fuzzValue := f.detector.DetectReflection(string(body), f.options.FuzzValues)
+		if reflected {
+			reflectionContext := f.detector.AnalyzeReflection(string(body), fuzzValue)
+			fuzzedURL.StatusCode = statusCode
+			fuzzedURL.ReflectionType = reflectionContext.Type
+			if reflectionContext.IsDangerous {
+				fuzzedURL.Type = "dangerous"
+				f.stats.IncrementVulnerableURLs()
+			} else {
+				fuzzedURL.Type = "reflected"
+				f.stats.IncrementReflectedURLs()
+			}
+			f.writer.Write(fuzzedURL)
+			continue
+		}
+
+		// No reflection: diff detection can still flag an accepted parameter.
+		if base != nil {
+			injectedExtra := 0
+			for _, fv := range f.options.FuzzValues {
+				if c := strings.Count(string(body), fv); c > 0 {
+					injectedExtra += c * len(fv)
+				}
+			}
+			if changed, reason := base.Compare(statusCode, len(body), injectedExtra); changed {
+				fuzzedURL.Type = "reacted"
+				fuzzedURL.StatusCode = statusCode
+				fuzzedURL.DiffReason = reason
+				f.stats.IncrementReactedURLs()
+				f.writer.Write(fuzzedURL)
 				continue
 			}
+		}
 
-			// Check for reflection
-			reflected, fuzzValue := f.detector.DetectReflection(string(body), f.options.FuzzValues)
-			if reflected {
-				// Analyze the reflection
-				reflectionContext := f.detector.AnalyzeReflection(string(body), fuzzValue)
-
-				// Update result with reflection details
-				fuzzedURL.StatusCode = statusCode
-				fuzzedURL.ReflectionType = reflectionContext.Type
-
-				if reflectionContext.IsDangerous {
-					fuzzedURL.Type = "dangerous"
-					f.stats.IncrementVulnerableURLs()
-				} else {
-					fuzzedURL.Type = "reflected"
-					f.stats.IncrementReflectedURLs()
-				}
-
-				// Write the result
-				f.writer.Write(fuzzedURL)
-			} else if len(body) > 0 && f.options.SmartInjection {
-				// No reflection but might still be interesting for smart injection
-				fuzzedURL.Type = "no-reflection"
-				fuzzedURL.StatusCode = statusCode
-
-				// For certain parameter types, we might want to log even without reflection
-				if fuzzedURL.ParameterType == "hidden" || fuzzedURL.ParameterType == "reusable" {
-					gologger.Debug().Msgf("No reflection for %s parameter: %s",
-						fuzzedURL.ParameterType, fuzzedURL.Parameter)
-					f.writer.Write(fuzzedURL)
-				}
-			}
-		} else {
-			// No verification, just output the URL
-			fuzzedURL.Type = "fuzzed"
+		if len(body) > 0 && f.options.SmartInjection &&
+			(fuzzedURL.ParameterType == "hidden" || fuzzedURL.ParameterType == "reusable") {
+			fuzzedURL.Type = "no-reflection"
+			fuzzedURL.StatusCode = statusCode
+			gologger.Debug().Msgf("No reflection for %s parameter: %s",
+				fuzzedURL.ParameterType, fuzzedURL.Parameter)
 			f.writer.Write(fuzzedURL)
 		}
 	}
 
 	return nil
+}
+
+// sendFuzz dispatches a generated request. A query injection (no Method) is a
+// plain GET; body/json/header injections carry a method, body and headers.
+func (f *Fuzzer) sendFuzz(r models.FuzzResult) (*http.Response, []byte, int, error) {
+	if r.Method == "" && r.Body == "" && len(r.ExtraHeaders) == 0 {
+		return f.client.Get(r.URL)
+	}
+	return f.client.Do(r.Method, r.URL, r.Body, r.ContentType, r.ExtraHeaders)
+}
+
+// learnBaseline probes the URL with distinct random unknown parameters so the
+// detector knows how the endpoint reacts to an arbitrary parameter.
+func (f *Fuzzer) learnBaseline(u *url.URL) (*baseline.Baseline, error) {
+	n := f.options.LearnRequests
+	if n <= 0 {
+		n = 6
+	}
+	return baseline.Learn(n, func(i int) (baseline.Probe, error) {
+		probe := *u
+		q := probe.Query()
+		q.Set(randomParam(), "1")
+		probe.RawQuery = q.Encode()
+		_, body, status, err := f.client.Get(probe.String())
+		if err != nil {
+			return baseline.Probe{}, err
+		}
+		return baseline.Probe{Status: status, BodyLen: len(body)}, nil
+	})
+}
+
+// randomParam returns an unlikely-to-exist parameter name.
+func randomParam() string {
+	const letters = "abcdefghijklmnopqrstuvwxyz0123456789"
+	b := make([]byte, 10)
+	for i := range b {
+		b[i] = letters[rand.Intn(len(letters))]
+	}
+	return "x9" + string(b)
 }
 
 // Apply smart injection strategies based on parameter types
