@@ -1,7 +1,9 @@
 package detector
 
 import (
+	"hash/fnv"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/admiralhr99/x9/internal/models"
@@ -35,11 +37,6 @@ func DefaultDetectorOptions() *DetectorOptions {
 // Detector detects reflections and vulnerabilities in HTTP responses
 type Detector struct {
 	options *DetectorOptions
-	// Compiled regex patterns for performance
-	jsRegex       *regexp.Regexp
-	htmlAttrRegex *regexp.Regexp
-	inputRegex    *regexp.Regexp
-	templateRegex *regexp.Regexp
 	// Cache for previously processed reflection analyses
 	reflectionCache map[string]models.ReflectionContext
 }
@@ -51,18 +48,10 @@ func New() *Detector {
 
 // NewWithOptions creates a new Detector with the given options
 func NewWithOptions(options *DetectorOptions) *Detector {
-	d := &Detector{
+	return &Detector{
 		options:         options,
 		reflectionCache: make(map[string]models.ReflectionContext),
 	}
-
-	// Pre-compile regex patterns for performance
-	d.jsRegex = regexp.MustCompile(`var\s+\w+\s*=\s*['"].*` + regexp.QuoteMeta("admiralinjected") + `.*['"]`)
-	d.htmlAttrRegex = regexp.MustCompile(`<\w+[^>]+\w+\s*=\s*['"].*` + regexp.QuoteMeta("admiralinjected") + `.*['"][^>]*>`)
-	d.inputRegex = regexp.MustCompile(`<input[^>]+value\s*=\s*['"].*` + regexp.QuoteMeta("admiralinjected") + `.*['"][^>]*>`)
-	d.templateRegex = regexp.MustCompile("`.*" + regexp.QuoteMeta("admiralinjected") + ".*`")
-
-	return d
 }
 
 // DetectReflection checks if any of the fuzz values are reflected in the response
@@ -96,7 +85,7 @@ func (d *Detector) AnalyzeReflection(body, fuzzValue string) models.ReflectionCo
 		context.Location = "JavaScript variable or string"
 
 		// Extract a sample of the reflection with context
-		context.Sample = d.extractContextSample(body, fuzzValue, d.jsRegex)
+		context.Sample = d.extractContextSample(body, fuzzValue, jsSampleRegex(fuzzValue))
 
 		// Cache and return
 		d.reflectionCache[cacheKey] = context
@@ -109,7 +98,7 @@ func (d *Detector) AnalyzeReflection(body, fuzzValue string) models.ReflectionCo
 		context.Location = "HTML attribute value"
 
 		// Extract a sample
-		context.Sample = d.extractContextSample(body, fuzzValue, d.htmlAttrRegex)
+		context.Sample = d.extractContextSample(body, fuzzValue, htmlAttrSampleRegex(fuzzValue))
 
 		// Cache and return
 		d.reflectionCache[cacheKey] = context
@@ -173,7 +162,7 @@ func (d *Detector) AnalyzeReflection(body, fuzzValue string) models.ReflectionCo
 		context.IsDangerous = true
 		context.Location = "JavaScript template literal"
 
-		context.Sample = d.extractContextSample(body, fuzzValue, d.templateRegex)
+		context.Sample = d.extractContextSample(body, fuzzValue, templateSampleRegex(fuzzValue))
 
 		// Cache and return
 		d.reflectionCache[cacheKey] = context
@@ -185,7 +174,7 @@ func (d *Detector) AnalyzeReflection(body, fuzzValue string) models.ReflectionCo
 		context.IsDangerous = true
 		context.Location = "Input value attribute"
 
-		context.Sample = d.extractContextSample(body, fuzzValue, d.inputRegex)
+		context.Sample = d.extractContextSample(body, fuzzValue, inputSampleRegex(fuzzValue))
 
 		// Cache and return
 		d.reflectionCache[cacheKey] = context
@@ -247,19 +236,17 @@ func (d *Detector) isInHTMLTagContext(body, fuzzValue string) bool {
 }
 
 func (d *Detector) isInDoubleQuoteContext(body, fuzzValue string) bool {
-	if strings.Contains(fuzzValue, `"admiralinjected"`) {
-		pattern := `["']admiralinjected["']{2}`
-		doubleQuoteRegex := regexp.MustCompile(pattern)
-		return doubleQuoteRegex.MatchString(body)
+	if strings.Contains(fuzzValue, `"`) {
+		pattern := `["']` + regexp.QuoteMeta(markerCore(fuzzValue)) + `["']{2}`
+		return regexp.MustCompile(pattern).MatchString(body)
 	}
 	return false
 }
 
 func (d *Detector) isInSingleQuoteContext(body, fuzzValue string) bool {
-	if strings.Contains(fuzzValue, `'admiralinjected'`) {
-		pattern := `['"]admiralinjected['"]'`
-		singleQuoteRegex := regexp.MustCompile(pattern)
-		return singleQuoteRegex.MatchString(body)
+	if strings.Contains(fuzzValue, `'`) {
+		pattern := `['"]` + regexp.QuoteMeta(markerCore(fuzzValue)) + `['"]'`
+		return regexp.MustCompile(pattern).MatchString(body)
 	}
 	return false
 }
@@ -367,11 +354,34 @@ func max(a, b int) int {
 	return b
 }
 
-// Simple hash calculation for cache key
+// calculateBodyHash returns a collision-resistant key for the body so the
+// reflection cache can't return another response's analysis.
 func calculateBodyHash(body string) string {
-	if len(body) < 100 {
-		return body
-	}
-	// Take samples from the beginning, middle and end
-	return body[:30] + body[len(body)/2-15:len(body)/2+15] + body[len(body)-30:]
+	h := fnv.New64a()
+	h.Write([]byte(body))
+	return strconv.FormatUint(h.Sum64(), 16)
+}
+
+// markerCore strips the quoting or tag wrapper from a fuzz value, leaving the
+// bare marker: `"foo"` -> foo, `'foo'` -> foo, `<b/foo` -> foo. It lets the
+// detector work with any -v marker instead of a hard-coded one.
+func markerCore(fuzz string) string {
+	s := strings.TrimPrefix(fuzz, "<b/")
+	return strings.Trim(s, `"'`)
+}
+
+func jsSampleRegex(fuzz string) *regexp.Regexp {
+	return regexp.MustCompile(`var\s+\w+\s*=\s*['"].*` + regexp.QuoteMeta(fuzz) + `.*['"]`)
+}
+
+func htmlAttrSampleRegex(fuzz string) *regexp.Regexp {
+	return regexp.MustCompile(`<\w+[^>]+\w+\s*=\s*['"].*` + regexp.QuoteMeta(fuzz) + `.*['"][^>]*>`)
+}
+
+func inputSampleRegex(fuzz string) *regexp.Regexp {
+	return regexp.MustCompile(`<input[^>]+value\s*=\s*['"].*` + regexp.QuoteMeta(fuzz) + `.*['"][^>]*>`)
+}
+
+func templateSampleRegex(fuzz string) *regexp.Regexp {
+	return regexp.MustCompile("`.*" + regexp.QuoteMeta(fuzz) + ".*`")
 }
