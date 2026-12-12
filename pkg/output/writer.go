@@ -40,11 +40,27 @@ type FileWriter struct {
 	verbose       bool
 	mutex         sync.Mutex
 	uniqueResults map[string]bool
+	allowDupes    bool // -id=false
+	statsOnly     bool // -so: no per-result console lines
 	stats         struct {
 		dangerous int
 		reflected int
 		total     int
 	}
+}
+
+// SetIgnoreDuplicates controls whether repeated results are dropped (default true).
+func (w *FileWriter) SetIgnoreDuplicates(ignore bool) {
+	w.mutex.Lock()
+	w.allowDupes = !ignore
+	w.mutex.Unlock()
+}
+
+// SetStatsOnly suppresses per-result console lines; the file is still written.
+func (w *FileWriter) SetStatsOnly(statsOnly bool) {
+	w.mutex.Lock()
+	w.statsOnly = statsOnly
+	w.mutex.Unlock()
 }
 
 // NewFileWriter creates a new FileWriter
@@ -75,16 +91,73 @@ func (w *FileWriter) Write(result models.FuzzResult) {
 	// Skip duplicates. Query injections differ by URL; body/header/json
 	// injections share a URL, so the key also covers the injection point,
 	// parameter, body and header.
-	key := dedupeKey(result)
-	if w.uniqueResults[key] {
-		return
+	if !w.allowDupes {
+		key := dedupeKey(result)
+		if w.uniqueResults[key] {
+			return
+		}
+		w.uniqueResults[key] = true
 	}
-	w.uniqueResults[key] = true
 	w.stats.total++
 
+	output := formatResult(result, w.format)
+
+	// Write to console based on result type and verbosity
+	// Skip console output for raw format unless verbose is enabled
+	if (w.format != FormatRaw || w.verbose) && !w.statsOnly {
+		switch result.Type {
+		case "dangerous":
+			if result.StatusCode != 0 {
+				gologger.Warning().Msgf("Type: vulnerable, Param: %s, Context: %s, Status: %d, URL: %s",
+					result.Parameter, result.ReflectionType, result.StatusCode, result.URL)
+			} else {
+				gologger.Warning().Msgf("Type: vulnerable, Param: %s, Context: %s, URL: %s",
+					result.Parameter, result.ReflectionType, result.URL)
+			}
+		case "reflected":
+			if result.StatusCode != 0 {
+				gologger.Info().Msgf("Type: reflected, Param: %s, Context: %s, Status: %d, URL: %s",
+					result.Parameter, result.ReflectionType, result.StatusCode, result.URL)
+			} else {
+				gologger.Info().Msgf("Type: reflected, Param: %s, Context: %s, URL: %s",
+					result.Parameter, result.ReflectionType, result.URL)
+			}
+		case "reacted":
+			gologger.Warning().Msgf("Type: reacted, Param: %s, Point: %s, Status: %d, %s, URL: %s",
+				result.Parameter, injectPointOrQuery(result.InjectPoint), result.StatusCode, result.DiffReason, result.URL)
+		default:
+			if w.verbose {
+				if result.StatusCode != 0 {
+					gologger.Debug().Msgf("Type: %s, Param: %s, Status: %d, URL: %s",
+						result.Type, result.Parameter, result.StatusCode, result.URL)
+				} else {
+					gologger.Debug().Msgf("Type: %s, Param: %s, URL: %s",
+						result.Type, result.Parameter, result.URL)
+				}
+			}
+		}
+	}
+	switch result.Type {
+	case "dangerous":
+		w.stats.dangerous++
+	case "reflected":
+		w.stats.reflected++
+	}
+
+	// In raw format, only output to console if no file is specified
+	if w.format == FormatRaw && w.file == nil {
+		fmt.Println(output)
+	} else if w.file != nil {
+		// Write to file if specified
+		fmt.Fprintln(w.file, output)
+	}
+}
+
+// formatResult renders one result line in the requested format.
+func formatResult(result models.FuzzResult, format Format) string {
 	var output string
 
-	switch w.format {
+	switch format {
 	case FormatJSON:
 		// JSON format with details
 		jsonData, err := json.Marshal(result)
@@ -129,48 +202,7 @@ func (w *FileWriter) Write(result models.FuzzResult) {
 		}
 	}
 
-	// Write to console based on result type and verbosity
-	// Skip console output for raw format unless verbose is enabled
-	if w.format != FormatRaw || w.verbose {
-		switch result.Type {
-		case "dangerous":
-			w.stats.dangerous++
-			if result.StatusCode != 0 {
-				gologger.Warning().Msgf("Type: vulnerable, Param: %s, Context: %s, Status: %d, URL: %s",
-					result.Parameter, result.ReflectionType, result.StatusCode, result.URL)
-			} else {
-				gologger.Warning().Msgf("Type: vulnerable, Param: %s, Context: %s, URL: %s",
-					result.Parameter, result.ReflectionType, result.URL)
-			}
-		case "reflected":
-			w.stats.reflected++
-			if result.StatusCode != 0 {
-				gologger.Info().Msgf("Type: reflected, Param: %s, Context: %s, Status: %d, URL: %s",
-					result.Parameter, result.ReflectionType, result.StatusCode, result.URL)
-			} else {
-				gologger.Info().Msgf("Type: reflected, Param: %s, Context: %s, URL: %s",
-					result.Parameter, result.ReflectionType, result.URL)
-			}
-		default:
-			if w.verbose {
-				if result.StatusCode != 0 {
-					gologger.Debug().Msgf("Type: %s, Param: %s, Status: %d, URL: %s",
-						result.Type, result.Parameter, result.StatusCode, result.URL)
-				} else {
-					gologger.Debug().Msgf("Type: %s, Param: %s, URL: %s",
-						result.Type, result.Parameter, result.URL)
-				}
-			}
-		}
-	}
-
-	// In raw format, only output to console if no file is specified
-	if w.format == FormatRaw && w.file == nil {
-		fmt.Println(output)
-	} else if w.file != nil {
-		// Write to file if specified
-		fmt.Fprintln(w.file, output)
-	}
+	return output
 }
 
 // Close closes the file and prints summary statistics
@@ -202,10 +234,13 @@ func (w *FileWriter) Close() {
 
 // ConsoleWriter writes results to the console only
 type ConsoleWriter struct {
-	verbose bool
-	format  Format
-	mutex   sync.Mutex
-	stats   struct {
+	verbose       bool
+	format        Format
+	mutex         sync.Mutex
+	uniqueResults map[string]bool
+	allowDupes    bool // -id=false
+	statsOnly     bool // -so
+	stats         struct {
 		dangerous int
 		reflected int
 		total     int
@@ -215,9 +250,24 @@ type ConsoleWriter struct {
 // NewConsoleWriter creates a new ConsoleWriter
 func NewConsoleWriter(verbose bool) *ConsoleWriter {
 	return &ConsoleWriter{
-		verbose: verbose,
-		format:  FormatURL, // Default format
+		verbose:       verbose,
+		format:        FormatURL, // Default format
+		uniqueResults: make(map[string]bool),
 	}
+}
+
+// SetIgnoreDuplicates controls whether repeated results are dropped (default true).
+func (w *ConsoleWriter) SetIgnoreDuplicates(ignore bool) {
+	w.mutex.Lock()
+	w.allowDupes = !ignore
+	w.mutex.Unlock()
+}
+
+// SetStatsOnly counts results without printing them.
+func (w *ConsoleWriter) SetStatsOnly(statsOnly bool) {
+	w.mutex.Lock()
+	w.statsOnly = statsOnly
+	w.mutex.Unlock()
 }
 
 // SetFormat sets the output format
@@ -227,52 +277,32 @@ func (w *ConsoleWriter) SetFormat(format Format) {
 	w.mutex.Unlock()
 }
 
-// Write writes a result to the console
+// Write writes a result to stdout in the configured format. Results go to
+// stdout (pipeable, and still shown with -silent); logs stay on stderr.
 func (w *ConsoleWriter) Write(result models.FuzzResult) {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
 
-	w.stats.total++
-
-	// For raw format, just print the URL and return
-	if w.format == FormatRaw {
-		fmt.Println(result.URL)
-		return
+	if !w.allowDupes {
+		key := dedupeKey(result)
+		if w.uniqueResults[key] {
+			return
+		}
+		w.uniqueResults[key] = true
 	}
 
+	w.stats.total++
 	switch result.Type {
 	case "dangerous":
 		w.stats.dangerous++
-		if result.StatusCode != 0 {
-			gologger.Warning().Msgf("Type: vulnerable, Param: %s, Context: %s, Status: %d, URL: %s",
-				result.Parameter, result.ReflectionType, result.StatusCode, result.URL)
-		} else {
-			gologger.Warning().Msgf("Type: vulnerable, Param: %s, Context: %s, URL: %s",
-				result.Parameter, result.ReflectionType, result.URL)
-		}
 	case "reflected":
 		w.stats.reflected++
-		if result.StatusCode != 0 {
-			gologger.Info().Msgf("Type: reflected, Param: %s, Context: %s, Status: %d, URL: %s",
-				result.Parameter, result.ReflectionType, result.StatusCode, result.URL)
-		} else {
-			gologger.Info().Msgf("Type: reflected, Param: %s, Context: %s, URL: %s",
-				result.Parameter, result.ReflectionType, result.URL)
-		}
-	case "reacted":
-		gologger.Warning().Msgf("Type: reacted, Param: %s, Point: %s, Status: %d, %s, URL: %s",
-			result.Parameter, injectPointOrQuery(result.InjectPoint), result.StatusCode, result.DiffReason, result.URL)
-	default:
-		if w.verbose {
-			if result.StatusCode != 0 {
-				gologger.Debug().Msgf("Type: %s, Param: %s, Status: %d, URL: %s",
-					result.Type, result.Parameter, result.StatusCode, result.URL)
-			} else {
-				gologger.Debug().Msgf("Type: %s, Param: %s, URL: %s",
-					result.Type, result.Parameter, result.URL)
-			}
-		}
 	}
+
+	if w.statsOnly {
+		return
+	}
+	fmt.Println(formatResult(result, w.format))
 }
 
 // Close prints summary statistics for the console writer
