@@ -2,8 +2,10 @@ package client
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -71,5 +73,44 @@ func TestRateLimit(t *testing.T) {
 	}
 	if el := time.Since(start); el < 450*time.Millisecond {
 		t.Fatalf("6 requests at 10 rps took %s", el)
+	}
+}
+
+// Responses are read up to maxResponseBodyBytes.
+func TestResponseBodyCap(t *testing.T) {
+	big := strings.Repeat("A", maxResponseBodyBytes+4096)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, big)
+	}))
+	defer srv.Close()
+	c, _ := New(Options{Timeout: 10})
+	_, body, status, err := c.Get(srv.URL)
+	if err != nil || status != 200 || len(body) != maxResponseBodyBytes {
+		t.Fatalf("status=%d len=%d err=%v", status, len(body), err)
+	}
+}
+
+// Sequential requests to one host reuse a single connection.
+func TestKeepAlive(t *testing.T) {
+	var conns int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "ok")
+	}))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			atomic.AddInt32(&conns, 1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	c, _ := New(Options{Timeout: 5})
+	for i := 0; i < 5; i++ {
+		if _, _, _, err := c.Get(srv.URL); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := atomic.LoadInt32(&conns); n != 1 {
+		t.Fatalf("opened %d connections for 5 requests, want 1", n)
 	}
 }

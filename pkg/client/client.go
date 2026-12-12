@@ -11,6 +11,9 @@ import (
 	"time"
 )
 
+// maxResponseBodyBytes caps how much of a response body is read into memory.
+const maxResponseBodyBytes = 10 << 20
+
 // Options contains configuration for the HTTP client
 type Options struct {
 	Timeout         int
@@ -64,10 +67,11 @@ func New(options Options) (*Client, error) {
 	// Initialize transport with custom settings
 	transport := &http.Transport{
 		// HTTP_PROXY/HTTPS_PROXY/NO_PROXY apply unless -x overrides them.
-		Proxy:           http.ProxyFromEnvironment,
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: options.SkipSSLVerify},
-		MaxIdleConns:    100,
-		IdleConnTimeout: 90 * time.Second,
+		Proxy:               http.ProxyFromEnvironment,
+		TLSClientConfig:     &tls.Config{InsecureSkipVerify: options.SkipSSLVerify},
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 20,
+		IdleConnTimeout:     90 * time.Second,
 	}
 
 	// Configure proxy if specified
@@ -99,7 +103,6 @@ func New(options Options) (*Client, error) {
 	headers["User-Agent"] = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.114 Safari/537.36"
 	headers["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8"
 	headers["Accept-Language"] = "en-US,en;q=0.5"
-	headers["Connection"] = "close"
 
 	if options.UserAgent != "" {
 		headers["User-Agent"] = options.UserAgent
@@ -189,7 +192,7 @@ func (c *Client) Do(method, urlStr, body, contentType string, extraHeaders map[s
 			continue
 		}
 
-		bodyBytes, err := io.ReadAll(resp.Body)
+		bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
 		resp.Body.Close()
 		if err != nil {
 			lastErr = fmt.Errorf("error reading response: %w", err)
