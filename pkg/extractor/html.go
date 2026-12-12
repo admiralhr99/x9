@@ -8,6 +8,28 @@ import (
 	"github.com/admiralhr99/x9/internal/models"
 )
 
+// Regexes are compiled once; HTML tag/attribute matching is case-insensitive.
+var (
+	hiddenInputRegex          = regexp.MustCompile(`(?i)<input[^>]+type=["']hidden["'][^>]+name=["']([^"']+)["']([^>]+value=["']([^"']*)["'])?[^>]*>`)
+	hiddenInputNameFirstRegex = regexp.MustCompile(`(?i)<input[^>]+name=["']([^"']+)["'][^>]+type=["']hidden["']([^>]+value=["']([^"']*)["'])?[^>]*>`)
+	formInputRegex            = regexp.MustCompile(`(?i)<input[^>]+name=["']([^"']+)["']([^>]+value=["']([^"']*)["'])?[^>]*>`)
+	formSelectRegex           = regexp.MustCompile(`(?i)<select[^>]+name=["']([^"']+)["'][^>]*>`)
+	formTextareaRegex         = regexp.MustCompile(`(?i)<textarea[^>]+name=["']([^"']+)["'][^>]*>`)
+	jsParamRegex              = regexp.MustCompile(`['"]([\w\-\.]+)['"]:\s*['"]?([^'"\{\}\[\],\s]*)['"]?`)
+	jsURLRegex                = regexp.MustCompile(`['"]([^'"]*\?[^'"]*=)['"]`)
+	urlRegex                  = regexp.MustCompile(`(https?://[^\s"'<>]+)`)
+	urlParamRegex             = regexp.MustCompile(`[\?&]([^=&]+)=`)
+	likelyParamRegex          = regexp.MustCompile(`^[a-zA-Z0-9_\-\.]+$`)
+
+	commonJSKeys = map[string]bool{
+		"id": true, "class": true, "style": true, "type": true,
+		"src": true, "href": true, "width": true, "height": true,
+		"title": true, "alt": true, "name": true, "value": true,
+		"data": true, "url": true, "method": true, "success": true,
+		"error": true, "complete": true, "callback": true,
+	}
+)
+
 // HTMLExtractor extracts parameters from HTML content
 type HTMLExtractor struct{}
 
@@ -32,12 +54,14 @@ func (e *HTMLExtractor) ExtractParameters(html, sourceURL string) []models.Param
 func (e *HTMLExtractor) ExtractHiddenParameters(html, sourceURL string) []models.ParameterInfo {
 	var params []models.ParameterInfo
 
-	// Extract hidden input fields
-	hiddenInputRegex := regexp.MustCompile(`<input[^>]+type=["']hidden["'][^>]+name=["']([^"']+)["']([^>]+value=["']([^"']*)["'])?[^>]*>`)
+	// Extract hidden input fields (type before or after name)
 	hiddenMatches := hiddenInputRegex.FindAllStringSubmatch(html, -1)
+	hiddenMatches = append(hiddenMatches, hiddenInputNameFirstRegex.FindAllStringSubmatch(html, -1)...)
 
+	seen := make(map[string]bool)
 	for _, match := range hiddenMatches {
-		if len(match) > 1 {
+		if len(match) > 1 && !seen[match[1]] {
+			seen[match[1]] = true
 			param := models.ParameterInfo{
 				Name:       match[1],
 				Type:       "hidden",
@@ -61,11 +85,6 @@ func (e *HTMLExtractor) ExtractHiddenParameters(html, sourceURL string) []models
 func (e *HTMLExtractor) extractFromForms(html, sourceURL string) []models.ParameterInfo {
 	var params []models.ParameterInfo
 
-	// Regular expressions for different form elements
-	formInputRegex := regexp.MustCompile(`<input[^>]+name=["']([^"']+)["']([^>]+value=["']([^"']*)["'])?[^>]*>`)
-	formSelectRegex := regexp.MustCompile(`<select[^>]+name=["']([^"']+)["'][^>]*>`)
-	formTextareaRegex := regexp.MustCompile(`<textarea[^>]+name=["']([^"']+)["'][^>]*>`)
-
 	// Find all matches
 	inputMatches := formInputRegex.FindAllStringSubmatch(html, -1)
 	selectMatches := formSelectRegex.FindAllStringSubmatch(html, -1)
@@ -76,7 +95,8 @@ func (e *HTMLExtractor) extractFromForms(html, sourceURL string) []models.Parame
 		if len(match) > 1 {
 			// Determine if this is a hidden input
 			isHidden := false
-			if strings.Contains(match[0], `type="hidden"`) || strings.Contains(match[0], `type='hidden'`) {
+			tag := strings.ToLower(match[0])
+			if strings.Contains(tag, `type="hidden"`) || strings.Contains(tag, `type='hidden'`) {
 				isHidden = true
 			}
 
@@ -135,7 +155,6 @@ func (e *HTMLExtractor) extractFromJavaScript(html, sourceURL string) []models.P
 
 	// Look for potential parameters in JavaScript code
 	// This is a simple approach and might need refinement
-	jsParamRegex := regexp.MustCompile(`['"]([\w\-\.]+)['"]:\s*['"]?([^'"\{\}\[\],\s]*)['"]?`)
 	jsMatches := jsParamRegex.FindAllStringSubmatch(html, -1)
 
 	for _, match := range jsMatches {
@@ -154,7 +173,6 @@ func (e *HTMLExtractor) extractFromJavaScript(html, sourceURL string) []models.P
 	}
 
 	// Also look for URL parameters in JavaScript code
-	jsURLRegex := regexp.MustCompile(`['"]([^'"]*\?[^'"]*=)['"]`)
 	jsURLMatches := jsURLRegex.FindAllStringSubmatch(html, -1)
 
 	for _, match := range jsURLMatches {
@@ -180,7 +198,6 @@ func (e *HTMLExtractor) extractFromURLs(html, sourceURL string) []models.Paramet
 	var params []models.ParameterInfo
 
 	// Find all URLs in the HTML
-	urlRegex := regexp.MustCompile(`(https?://[^\s"'<>]+)`)
 	urlMatches := urlRegex.FindAllString(html, -1)
 
 	// Extract parameters from each URL
@@ -217,8 +234,7 @@ func (e *HTMLExtractor) extractParamsFromURLPattern(pattern string) []string {
 	var params []string
 
 	// Look for parameter patterns like param=value or param=
-	paramRegex := regexp.MustCompile(`[\?&]([^=&]+)=`)
-	matches := paramRegex.FindAllStringSubmatch(pattern, -1)
+	matches := urlParamRegex.FindAllStringSubmatch(pattern, -1)
 
 	for _, match := range matches {
 		if len(match) > 1 {
@@ -231,20 +247,11 @@ func (e *HTMLExtractor) extractParamsFromURLPattern(pattern string) []string {
 
 // Helper function to filter out common JS object keys
 func isCommonJSKey(key string) bool {
-	commonKeys := map[string]bool{
-		"id": true, "class": true, "style": true, "type": true,
-		"src": true, "href": true, "width": true, "height": true,
-		"title": true, "alt": true, "name": true, "value": true,
-		"data": true, "url": true, "method": true, "success": true,
-		"error": true, "complete": true, "callback": true,
-	}
-
-	return commonKeys[key]
+	return commonJSKeys[key]
 }
 
 // Helper function to determine if a string is likely to be a parameter
 func isLikelyParameter(s string) bool {
 	// Parameters are typically all lowercase or camelCase and don't contain special chars
-	paramRegex := regexp.MustCompile(`^[a-zA-Z0-9_\-\.]+$`)
-	return paramRegex.MatchString(s)
+	return likelyParamRegex.MatchString(s)
 }
