@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -18,19 +19,52 @@ type Options struct {
 	Proxy           string
 	Headers         string
 	Cookies         string
+	UserAgent       string        // overrides the default User-Agent (-ua)
+	RateLimit       int           // max requests per second across all workers, 0 = unlimited (-rl)
+	Retries         int           // extra attempts after a network error (-r)
+	RetryWait       time.Duration // pause between attempts (-rw)
 }
 
 // Client represents an HTTP client
 type Client struct {
-	client  *http.Client
-	headers map[string]string
-	cookies string
+	client    *http.Client
+	headers   map[string]string
+	cookies   string
+	limiter   *limiter
+	retries   int
+	retryWait time.Duration
+}
+
+// limiter spaces requests evenly so the global rate never exceeds the limit.
+type limiter struct {
+	mu       sync.Mutex
+	next     time.Time
+	interval time.Duration
+}
+
+func (l *limiter) wait() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	now := time.Now()
+	if l.next.Before(now) {
+		l.next = now
+	}
+	delay := l.next.Sub(now)
+	l.next = l.next.Add(l.interval)
+	l.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
 }
 
 // New creates a new HTTP client with the given options
 func New(options Options) (*Client, error) {
 	// Initialize transport with custom settings
 	transport := &http.Transport{
+		// HTTP_PROXY/HTTPS_PROXY/NO_PROXY apply unless -x overrides them.
+		Proxy:           http.ProxyFromEnvironment,
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: options.SkipSSLVerify},
 		MaxIdleConns:    100,
 		IdleConnTimeout: 90 * time.Second,
@@ -67,6 +101,10 @@ func New(options Options) (*Client, error) {
 	headers["Accept-Language"] = "en-US,en;q=0.5"
 	headers["Connection"] = "close"
 
+	if options.UserAgent != "" {
+		headers["User-Agent"] = options.UserAgent
+	}
+
 	if options.Headers != "" {
 		headerPairs := strings.Split(options.Headers, ",")
 		for _, header := range headerPairs {
@@ -77,11 +115,27 @@ func New(options Options) (*Client, error) {
 		}
 	}
 
-	return &Client{
-		client:  httpClient,
-		headers: headers,
-		cookies: options.Cookies,
-	}, nil
+	c := &Client{
+		client:    httpClient,
+		headers:   headers,
+		cookies:   options.Cookies,
+		retries:   options.Retries,
+		retryWait: options.RetryWait,
+	}
+	if options.RateLimit > 0 {
+		c.limiter = &limiter{interval: time.Second / time.Duration(options.RateLimit)}
+	}
+	return c, nil
+}
+
+// setHeader sets a request header. Host has to go on req.Host: net/http
+// ignores a "Host" entry in req.Header.
+func setHeader(req *http.Request, key, value string) {
+	if strings.EqualFold(key, "Host") {
+		req.Host = value
+		return
+	}
+	req.Header.Set(key, value)
 }
 
 // Get performs a GET request to the given URL.
@@ -97,40 +151,53 @@ func (c *Client) Do(method, urlStr, body, contentType string, extraHeaders map[s
 	if method == "" {
 		method = "GET"
 	}
-	var bodyReader io.Reader
-	if body != "" {
-		bodyReader = strings.NewReader(body)
-	}
-	req, err := http.NewRequest(method, urlStr, bodyReader)
-	if err != nil {
-		return nil, nil, 0, fmt.Errorf("error creating request: %w", err)
-	}
 
-	// Default headers first, then per-request overrides.
-	for key, value := range c.headers {
-		req.Header.Set(key, value)
-	}
-	if c.cookies != "" {
-		req.Header.Set("Cookie", c.cookies)
-	}
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-	for key, value := range extraHeaders {
-		req.Header.Set(key, value)
-	}
+	var lastErr error
+	for attempt := 0; attempt <= c.retries; attempt++ {
+		if attempt > 0 && c.retryWait > 0 {
+			time.Sleep(c.retryWait)
+		}
 
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, nil, 0, fmt.Errorf("error making request: %w", err)
-	}
-	defer resp.Body.Close()
+		var bodyReader io.Reader
+		if body != "" {
+			bodyReader = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, urlStr, bodyReader)
+		if err != nil {
+			// A malformed request won't get better on retry.
+			return nil, nil, 0, fmt.Errorf("error creating request: %w", err)
+		}
 
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return resp, nil, resp.StatusCode, fmt.Errorf("error reading response: %w", err)
+		// Default headers first, then per-request overrides.
+		for key, value := range c.headers {
+			setHeader(req, key, value)
+		}
+		if c.cookies != "" {
+			req.Header.Set("Cookie", c.cookies)
+		}
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		for key, value := range extraHeaders {
+			setHeader(req, key, value)
+		}
+
+		c.limiter.wait()
+		resp, err := c.client.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("error making request: %w", err)
+			continue
+		}
+
+		bodyBytes, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			lastErr = fmt.Errorf("error reading response: %w", err)
+			continue
+		}
+		return resp, bodyBytes, resp.StatusCode, nil
 	}
-	return resp, bodyBytes, resp.StatusCode, nil
+	return nil, nil, 0, lastErr
 }
 
 // Head performs a HEAD request to the given URL
