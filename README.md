@@ -29,10 +29,10 @@ git clone https://github.com/admiralhr99/x9.git
 cd x9
 
 # Build
-make build
+go build -o x9 ./cmd/x9
 
 # Install
-make install
+go install ./cmd/x9
 ```
 
 ## Usage
@@ -56,7 +56,8 @@ x9 -l urls.txt -p params.txt -vf -ip header
 # length) without reflecting — catches hidden params like debug=1, admin=1
 x9 -l urls.txt -p params.txt -vf -diff
 
-# Generate Nuclei templates
+# Generate Nuclei templates (x9-injection-detection.yaml, x9-open-redirect-detection.yaml)
+# They include a headless check, so run nuclei with -headless
 x9 -nt
 ```
 
@@ -78,7 +79,7 @@ x9 -nt
 - `-sens, --sensitivity`: Detection sensitivity (1-10) (default: 5)
 - `-ip, --inject-point`: Where to inject the payload: `query` (default), `body`, `json`, `header`
 - `-X, --method`: HTTP method override (default: GET for query/header, POST for body/json)
-- `-diff, --diff-detect`: Flag parameters that change the response (status or length) even without reflection
+- `-diff, --diff-detect`: Flag parameters that change the response (status or length) even without reflection (implies `-vf`)
 - `-lr, --learn-requests`: Baseline learning requests per URL for `-diff` (default: 6)
 
 #### Configuration Options
@@ -91,6 +92,7 @@ x9 -nt
 - `-C, --cookies`: Cookies as key=value separated by semicolon
 
 #### Output Options
+Results are printed to stdout (logs go to stderr), so `-s` still prints results and output can be piped. Use `-R` for bare URLs.
 - `-o, --output`: Output file to save results
 - `-fmt, --format`: Output format: url, json, nuclei (default: url)
 - `-V, --verbose`: Verbose output
@@ -111,7 +113,7 @@ X9 classifies parameters into three categories:
 ### Generation Strategies
 
 - **Combine**: Keep existing parameters and add new ones from the parameter list
-- **Replace**: Replace existing parameters with parameters from the list
+- **Replace**: Replace existing parameters with parameters from the list (each request carries only the tested parameter)
 - **Add**: Add parameters from the list to the URL, keeping existing ones
 
 ### Value Strategies
@@ -131,13 +133,13 @@ x9 -l urls.txt -p parameters.txt -v '<b/admiralinjected' -gs combine -vs suffix
 ### Finding XSS Vulnerabilities
 
 ```bash
-x9 -l urls.txt -c 40 -v '<b/admiralinjected,"admiralinjected"' -gs combine -vs suffix -p xss-params.txt -vf | nuclei -t templates/parameter-discovery-html.yaml -silent
+x9 -l urls.txt -c 40 -v '<b/admiralinjected,"admiralinjected"' -gs combine -vs suffix -p xss-params.txt -vf -R | nuclei -headless -t x9-injection-detection.yaml -silent
 ```
 
 ### Finding Open Redirect Vulnerabilities
 
 ```bash
-x9 -l urls.txt -c 40 -v 'https://admiral.com' -gs combine -vs replace -p redirect-params.txt -vf | nuclei -t templates/openredirect-discovery-html.yaml -silent
+x9 -l urls.txt -c 40 -v 'https://admiral.com' -gs combine -vs replace -p redirect-params.txt -vf -R | nuclei -headless -t x9-open-redirect-detection.yaml -silent
 ```
 
 ## License
