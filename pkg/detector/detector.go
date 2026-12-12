@@ -35,6 +35,10 @@ func DefaultDetectorOptions() *DetectorOptions {
 	}
 }
 
+// maxReflectionCacheSize caps the reflection cache so large scans don't
+// grow memory without bound.
+const maxReflectionCacheSize = 10000
+
 // Detector detects reflections and vulnerabilities in HTTP responses
 type Detector struct {
 	options *DetectorOptions
@@ -82,6 +86,9 @@ func (d *Detector) AnalyzeReflection(body, fuzzValue string) models.ReflectionCo
 	context := d.analyzeReflection(body, fuzzValue)
 
 	d.cacheMu.Lock()
+	if len(d.reflectionCache) >= maxReflectionCacheSize {
+		d.reflectionCache = make(map[string]models.ReflectionContext)
+	}
 	d.reflectionCache[cacheKey] = context
 	d.cacheMu.Unlock()
 	return context
@@ -196,7 +203,7 @@ func (d *Detector) analyzeReflection(body, fuzzValue string) models.ReflectionCo
 
 func (d *Detector) isInJavaScriptContext(body, fuzzValue string) bool {
 	// Regular expression check
-	jsVarPattern := `var\s+\w+\s*=\s*['"].*` + regexp.QuoteMeta(fuzzValue) + `.*['"]`
+	jsVarPattern := `(?:var|let|const)\s+\w+\s*=\s*['"].*` + regexp.QuoteMeta(fuzzValue) + `.*['"]`
 	jsVarRegex := regexp.MustCompile(jsVarPattern)
 
 	// Additional checks for JavaScript context based on sensitivity
@@ -325,13 +332,12 @@ func (d *Detector) SetSensitivity(level int) {
 // CheckCustomPatterns checks for custom defined patterns
 func (d *Detector) CheckCustomPatterns(body, fuzzValue string) (bool, string, string) {
 	for name, pattern := range d.options.CustomPatterns {
-		regex := regexp.MustCompile(strings.ReplaceAll(pattern, "FUZZ", regexp.QuoteMeta(fuzzValue)))
-		if regex.MatchString(body) {
-			matches := regex.FindStringSubmatch(body)
-			if len(matches) > 0 {
-				return true, name, d.truncateSample(matches[0])
-			}
-			return true, name, ""
+		regex, err := regexp.Compile(strings.ReplaceAll(pattern, "FUZZ", regexp.QuoteMeta(fuzzValue)))
+		if err != nil {
+			continue
+		}
+		if matches := regex.FindStringSubmatch(body); len(matches) > 0 {
+			return true, name, d.truncateSample(matches[0])
 		}
 	}
 	return false, "", ""
@@ -376,7 +382,7 @@ func markerCore(fuzz string) string {
 }
 
 func jsSampleRegex(fuzz string) *regexp.Regexp {
-	return regexp.MustCompile(`var\s+\w+\s*=\s*['"].*` + regexp.QuoteMeta(fuzz) + `.*['"]`)
+	return regexp.MustCompile(`(?:var|let|const)\s+\w+\s*=\s*['"].*` + regexp.QuoteMeta(fuzz) + `.*['"]`)
 }
 
 func htmlAttrSampleRegex(fuzz string) *regexp.Regexp {

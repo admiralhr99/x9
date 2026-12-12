@@ -1,8 +1,11 @@
 package detector
 
 import (
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/admiralhr99/x9/internal/models"
 )
 
 func TestDetectReflection(t *testing.T) {
@@ -210,5 +213,44 @@ func TestAnalyzeReflectionConcurrent(t *testing.T) {
 	}
 	for i := 0; i < 8; i++ {
 		<-done
+	}
+}
+
+// Single-quote samples come from the same pattern the context check uses.
+func TestSingleQuoteSample(t *testing.T) {
+	d := New()
+	ctx := d.AnalyzeReflection(`x = ''mymarker7'';`, `'mymarker7'`)
+	if ctx.Type != "single_quote" || !strings.Contains(ctx.Sample, "mymarker7") {
+		t.Fatalf("type=%q sample=%q", ctx.Type, ctx.Sample)
+	}
+}
+
+func TestJSContextLetConst(t *testing.T) {
+	d := New()
+	for _, kw := range []string{"var", "let", "const"} {
+		ctx := d.AnalyzeReflection(`<script>`+kw+` q = "<b/zz9";</script>`, "<b/zz9")
+		if ctx.Type != "javascript" || !ctx.IsDangerous || ctx.Sample == "" {
+			t.Errorf("%s: type=%q dangerous=%v sample=%q", kw, ctx.Type, ctx.IsDangerous, ctx.Sample)
+		}
+	}
+}
+
+func TestReflectionCacheBounded(t *testing.T) {
+	d := New()
+	for i := 0; i < maxReflectionCacheSize; i++ {
+		d.reflectionCache[strconv.Itoa(i)] = models.ReflectionContext{}
+	}
+	d.AnalyzeReflection("body <b/m", "<b/m")
+	if n := len(d.reflectionCache); n > maxReflectionCacheSize {
+		t.Fatalf("cache size %d exceeds cap %d", n, maxReflectionCacheSize)
+	}
+}
+
+func TestCustomPatternInvalidRegexNoPanic(t *testing.T) {
+	d := New()
+	d.options.CustomPatterns = map[string]string{"bad": `(FUZZ`, "good": `id=FUZZ`}
+	ok, name, _ := d.CheckCustomPatterns("id=m1", "m1")
+	if !ok || name != "good" {
+		t.Fatalf("ok=%v name=%q", ok, name)
 	}
 }
