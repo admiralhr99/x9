@@ -1,7 +1,9 @@
 package fuzzer
 
 import (
+	"errors"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -26,13 +28,21 @@ type FuzzOptions struct {
 	ExtractParams        bool
 	ParamTypes           string
 	SmartInjection       bool
-	DetectionSensitivity int    // 1-10 scale for detection sensitivity
-	ConcurrentScans      int    // Number of concurrent scans
-	InjectPoint          string // query, body, json, header
-	Method               string // HTTP method override
-	DiffDetect           bool   // detect response changes without reflection
-	LearnRequests        int    // baseline learning requests per URL
+	DetectionSensitivity int      // 1-10 scale for detection sensitivity
+	ConcurrentScans      int      // Number of concurrent scans
+	InjectPoint          string   // query, body, json, header
+	Method               string   // HTTP method override
+	DiffDetect           bool     // detect response changes without reflection
+	LearnRequests        int      // baseline learning requests per URL
+	DisabledChecks       []string // detector checks to skip (-dc)
+	MaxSampleLength      int      // max reflection sample length (-ms)
+	NoProgress           bool     // disable progress reporting (-np)
 }
+
+// maxConsecutiveErrors is how many back-to-back network failures end fuzzing
+// of a URL, so an unreachable host doesn't tie up a worker for every
+// param x value combination.
+const maxConsecutiveErrors = 3
 
 // Fuzzer represents a parameter fuzzer
 type Fuzzer struct {
@@ -43,6 +53,7 @@ type Fuzzer struct {
 	options         FuzzOptions
 	stats           *models.Stats
 	parameterCache  map[string][]models.ParameterInfo // Cache discovered parameters
+	cacheMu         sync.Mutex                        // Guards parameterCache (shared by workers)
 	concurrentLimit chan struct{}                     // Semaphore for limiting concurrency
 	wg              sync.WaitGroup                    // WaitGroup for tracking goroutines
 }
@@ -53,6 +64,14 @@ func New(httpClient *client.Client, writer output.Writer, options FuzzOptions, s
 	detectorOptions := detector.DefaultDetectorOptions()
 	if options.DetectionSensitivity > 0 {
 		detectorOptions.Sensitivity = options.DetectionSensitivity
+	}
+	if options.MaxSampleLength > 0 {
+		detectorOptions.MaxSampleLength = options.MaxSampleLength
+	}
+	for _, c := range options.DisabledChecks {
+		if c = strings.TrimSpace(c); c != "" {
+			detectorOptions.DisabledChecks[c] = true
+		}
 	}
 
 	// Set up concurrency
@@ -90,10 +109,11 @@ func (f *Fuzzer) FuzzURL(urlStr string, parameters []string, includeOriginal boo
 		return err
 	}
 
-	// Add trailing slash to path if it's missing and there's no query string yet
-	// This ensures proper URL formatting for sites that expect a trailing slash
-	if !strings.HasSuffix(parsedURL.Path, "/") && parsedURL.RawQuery == "" {
-		parsedURL.Path += "/"
+	// Give a bare host a root path (https://t.com -> https://t.com/). Only an
+	// empty path is touched: appending "/" to /search.php or /api/users would
+	// hit a different (often 404/301) route.
+	if parsedURL.Path == "" && parsedURL.Opaque == "" {
+		parsedURL.Path = "/"
 		// Update the URL string with the normalized path
 		urlStr = parsedURL.String()
 		gologger.Debug().Msgf("Added trailing slash to URL: %s", urlStr)
@@ -117,7 +137,9 @@ func (f *Fuzzer) FuzzURL(urlStr string, parameters []string, includeOriginal boo
 
 	// Check if we have cached parameters for this domain
 	domainKey := parsedURL.Hostname()
+	f.cacheMu.Lock()
 	cachedParams, hasCached := f.parameterCache[domainKey]
+	f.cacheMu.Unlock()
 
 	if f.options.ExtractParams {
 		if hasCached {
@@ -125,14 +147,12 @@ func (f *Fuzzer) FuzzURL(urlStr string, parameters []string, includeOriginal boo
 			discoveredParams = cachedParams
 			gologger.Debug().Msgf("Using %d cached parameters for %s", len(cachedParams), domainKey)
 		} else {
-			// Get the page content to extract parameters
+			// Get the page content to extract parameters. A failed fetch only
+			// skips extraction; the URL's own and wordlist params still run.
 			_, body, statusCode, err := f.client.Get(urlStr)
 			if err != nil {
-				gologger.Warning().Msgf("Error fetching URL %s: %s", urlStr, err)
-				return err
-			}
-
-			if statusCode >= 200 && statusCode < 500 {
+				gologger.Warning().Msgf("Error fetching URL %s for extraction: %s", urlStr, err)
+			} else if statusCode >= 200 && statusCode < 500 {
 				// Extract hidden inputs
 				hiddenParams := f.extractor.ExtractHiddenParameters(string(body), urlStr)
 				for _, param := range hiddenParams {
@@ -160,7 +180,9 @@ func (f *Fuzzer) FuzzURL(urlStr string, parameters []string, includeOriginal boo
 				}
 
 				// Cache the discovered parameters for this domain
+				f.cacheMu.Lock()
 				f.parameterCache[domainKey] = discoveredParams
+				f.cacheMu.Unlock()
 
 				gologger.Debug().Msgf("Discovered and cached %d parameters from %s", len(discoveredParams), urlStr)
 			}
@@ -174,7 +196,7 @@ func (f *Fuzzer) FuzzURL(urlStr string, parameters []string, includeOriginal boo
 	for param, values := range existingParams {
 		paramInfo := models.ParameterInfo{
 			Name:      param,
-			Type:      f.stats.ParameterTypes[param],
+			Type:      f.stats.GetParameterType(param),
 			SourceURL: urlStr,
 		}
 
@@ -218,7 +240,7 @@ func (f *Fuzzer) FuzzURL(urlStr string, parameters []string, includeOriginal boo
 		paramTypes := strings.Split(f.options.ParamTypes, ",")
 		paramTypeMap := make(map[string]bool)
 		for _, t := range paramTypes {
-			paramTypeMap[t] = true
+			paramTypeMap[strings.TrimSpace(t)] = true
 		}
 
 		var filteredParams []models.ParameterInfo
@@ -242,6 +264,13 @@ func (f *Fuzzer) FuzzURL(urlStr string, parameters []string, includeOriginal boo
 	case "", PointQuery:
 		strategy := newStrategy(f.options.GenerationStrategy, f.options.ValueStrategy)
 		fuzzedURLs = strategy.GenerateFuzzedURLs(parsedURL, paramsToFuzz, f.options.FuzzValues)
+		// Honour -X for query injection too (sendFuzz only switches off the
+		// plain GET path when Method is set).
+		if f.options.Method != "" {
+			for i := range fuzzedURLs {
+				fuzzedURLs[i].Method = f.options.Method
+			}
+		}
 	default:
 		fuzzedURLs = generateInjectionRequests(parsedURL, paramsToFuzz, f.options.FuzzValues,
 			f.options.InjectPoint, f.options.ValueStrategy, f.options.Method)
@@ -261,6 +290,7 @@ func (f *Fuzzer) FuzzURL(urlStr string, parameters []string, includeOriginal boo
 	}
 
 	// Process fuzzed requests
+	consecutiveErrs := 0
 	for _, fuzzedURL := range fuzzedURLs {
 		if !f.options.VerifyInjection {
 			fuzzedURL.Type = "fuzzed"
@@ -271,8 +301,16 @@ func (f *Fuzzer) FuzzURL(urlStr string, parameters []string, includeOriginal boo
 		_, body, statusCode, err := f.sendFuzz(fuzzedURL)
 		if err != nil {
 			gologger.Debug().Msgf("Error making request to %s: %s", fuzzedURL.URL, err)
+			if isNetworkError(err) {
+				consecutiveErrs++
+				if consecutiveErrs >= maxConsecutiveErrors {
+					gologger.Warning().Msgf("Skipping rest of %s after %d consecutive network errors: %s", urlStr, consecutiveErrs, err)
+					return err
+				}
+			}
 			continue
 		}
+		consecutiveErrs = 0
 
 		// Check for reflection first.
 		reflected, fuzzValue := f.detector.DetectReflection(string(body), f.options.FuzzValues)
@@ -332,23 +370,57 @@ func (f *Fuzzer) sendFuzz(r models.FuzzResult) (*http.Response, []byte, int, err
 }
 
 // learnBaseline probes the URL with distinct random unknown parameters so the
-// detector knows how the endpoint reacts to an arbitrary parameter.
+// detector knows how the endpoint reacts to an arbitrary parameter. Probes use
+// the same injection point, method and query shape as the real fuzz requests;
+// otherwise e.g. a POST body fuzz would be compared against a GET baseline and
+// every request would look "reacted".
 func (f *Fuzzer) learnBaseline(u *url.URL) (*baseline.Baseline, error) {
 	n := f.options.LearnRequests
 	if n <= 0 {
 		n = 6
 	}
 	return baseline.Learn(n, func(i int) (baseline.Probe, error) {
-		probe := *u
-		q := probe.Query()
-		q.Set(randomParam(), "1")
-		probe.RawQuery = q.Encode()
-		_, body, status, err := f.client.Get(probe.String())
+		_, body, status, err := f.sendFuzz(f.probeRequest(u, randomParam()))
 		if err != nil {
 			return baseline.Probe{}, err
 		}
 		return baseline.Probe{Status: status, BodyLen: len(body)}, nil
 	})
+}
+
+// probeRequest builds a benign request carrying the unknown parameter name at
+// the configured injection point.
+func (f *Fuzzer) probeRequest(u *url.URL, name string) models.FuzzResult {
+	switch f.options.InjectPoint {
+	case "", PointQuery:
+		probe := *u
+		q := probe.Query()
+		if f.options.GenerationStrategy == "replace" {
+			// replace sends only the tested parameter
+			q = url.Values{}
+		}
+		q.Set(name, "1")
+		probe.RawQuery = q.Encode()
+		return models.FuzzResult{URL: probe.String(), Method: f.options.Method}
+	default:
+		reqs := generateInjectionRequests(u, []models.ParameterInfo{{Name: name}}, []string{"1"},
+			f.options.InjectPoint, "replace", f.options.Method)
+		if len(reqs) == 0 {
+			return models.FuzzResult{URL: u.String(), Method: f.options.Method}
+		}
+		return reqs[0]
+	}
+}
+
+// isNetworkError reports whether err came from the network (dial, DNS,
+// connection reset, timeout) rather than from building the request.
+func isNetworkError(err error) bool {
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // randomParam returns an unlikely-to-exist parameter name.
@@ -390,7 +462,7 @@ func (f *Fuzzer) FuzzURLs(urls []string, parameters []string, includeOriginal bo
 	var progressMutex sync.Mutex
 
 	// Start progress reporting goroutine
-	if totalCount > 10 {
+	if totalCount > 10 && !f.options.NoProgress {
 		go func() {
 			for {
 				time.Sleep(2 * time.Second)

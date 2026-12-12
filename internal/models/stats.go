@@ -89,6 +89,15 @@ func (s *Stats) AddParameter(name, paramType, source string) {
 	}
 }
 
+// GetParameterType returns the recorded type of a parameter ("" if unknown).
+// ParameterTypes is written concurrently by AddParameter, so reads must go
+// through the mutex too.
+func (s *Stats) GetParameterType(name string) string {
+	s.Mutex.Lock()
+	defer s.Mutex.Unlock()
+	return s.ParameterTypes[name]
+}
+
 // GetUniqueParametersCount returns the count of unique parameters
 func (s *Stats) GetUniqueParametersCount() int {
 	s.Mutex.Lock()

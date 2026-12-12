@@ -68,20 +68,23 @@ func (s *CombineStrategy) GenerateFuzzedURLs(parsedURL *url.URL, params []models
 		}
 	}
 
-	// Fuzz existing parameters
+	// Fuzz existing parameters. Only those still in params are fuzzed, so the
+	// -pt filter applies to the URL's own parameters too.
 	for param, value := range existingParams {
+		paramType, ok := "", false
+		for _, p := range params {
+			if p.Name == param {
+				paramType, ok = p.Type, true
+				break
+			}
+		}
+		if !ok {
+			continue
+		}
+
 		for _, fuzzValue := range fuzzValues {
 			fuzzedValue := applyValueStrategy(value, fuzzValue, s.ValueStrategy)
 			fuzzedURL := generateURL(parsedURL, param, fuzzedValue)
-
-			// Find parameter type
-			paramType := "normal"
-			for _, p := range params {
-				if p.Name == param {
-					paramType = p.Type
-					break
-				}
-			}
 
 			results = append(results, models.FuzzResult{
 				URL:           fuzzedURL,
@@ -113,14 +116,25 @@ type ReplaceStrategy struct {
 	ValueStrategy string
 }
 
-// GenerateFuzzedURLs implements the Strategy interface for ReplaceStrategy
+// GenerateFuzzedURLs implements the Strategy interface for ReplaceStrategy.
+// The URL's existing query is dropped: each request carries only the tested
+// parameter. If that parameter was in the original query, the value strategy
+// is applied to its original value.
 func (s *ReplaceStrategy) GenerateFuzzedURLs(parsedURL *url.URL, params []models.ParameterInfo, fuzzValues []string) []models.FuzzResult {
 	var results []models.FuzzResult
+
+	original := parsedURL.Query()
+	base := *parsedURL
+	base.RawQuery = ""
 
 	// Fuzz all parameters, whether they exist or not
 	for _, param := range params {
 		for _, fuzzValue := range fuzzValues {
-			fuzzedURL := generateURL(parsedURL, param.Name, fuzzValue)
+			value := fuzzValue
+			if v, ok := original[param.Name]; ok && len(v) > 0 {
+				value = applyValueStrategy(v[0], fuzzValue, s.ValueStrategy)
+			}
+			fuzzedURL := generateURL(&base, param.Name, value)
 			results = append(results, models.FuzzResult{
 				URL:           fuzzedURL,
 				Parameter:     param.Name,
