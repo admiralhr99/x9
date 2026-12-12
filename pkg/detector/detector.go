@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/admiralhr99/x9/internal/models"
 )
@@ -37,7 +38,9 @@ func DefaultDetectorOptions() *DetectorOptions {
 // Detector detects reflections and vulnerabilities in HTTP responses
 type Detector struct {
 	options *DetectorOptions
-	// Cache for previously processed reflection analyses
+	// Cache for previously processed reflection analyses. The fuzzer shares
+	// one Detector across all workers, so access is guarded by cacheMu.
+	cacheMu         sync.Mutex
 	reflectionCache map[string]models.ReflectionContext
 }
 
@@ -64,14 +67,28 @@ func (d *Detector) DetectReflection(body string, fuzzValues []string) (bool, str
 	return false, ""
 }
 
-// AnalyzeReflection analyzes where and how a value is reflected
+// AnalyzeReflection analyzes where and how a value is reflected. It is safe
+// for concurrent use.
 func (d *Detector) AnalyzeReflection(body, fuzzValue string) models.ReflectionContext {
 	// Check if we have a cached result
 	cacheKey := fuzzValue + "|" + calculateBodyHash(body)
-	if cached, exists := d.reflectionCache[cacheKey]; exists {
+	d.cacheMu.Lock()
+	cached, exists := d.reflectionCache[cacheKey]
+	d.cacheMu.Unlock()
+	if exists {
 		return cached
 	}
 
+	context := d.analyzeReflection(body, fuzzValue)
+
+	d.cacheMu.Lock()
+	d.reflectionCache[cacheKey] = context
+	d.cacheMu.Unlock()
+	return context
+}
+
+// analyzeReflection does the uncached context analysis.
+func (d *Detector) analyzeReflection(body, fuzzValue string) models.ReflectionContext {
 	// Initialize the reflection context
 	context := models.ReflectionContext{
 		Type:        "body",
@@ -87,8 +104,6 @@ func (d *Detector) AnalyzeReflection(body, fuzzValue string) models.ReflectionCo
 		// Extract a sample of the reflection with context
 		context.Sample = d.extractContextSample(body, fuzzValue, jsSampleRegex(fuzzValue))
 
-		// Cache and return
-		d.reflectionCache[cacheKey] = context
 		return context
 	}
 
@@ -100,8 +115,6 @@ func (d *Detector) AnalyzeReflection(body, fuzzValue string) models.ReflectionCo
 		// Extract a sample
 		context.Sample = d.extractContextSample(body, fuzzValue, htmlAttrSampleRegex(fuzzValue))
 
-		// Cache and return
-		d.reflectionCache[cacheKey] = context
 		return context
 	}
 
@@ -110,18 +123,12 @@ func (d *Detector) AnalyzeReflection(body, fuzzValue string) models.ReflectionCo
 		context.IsDangerous = true
 		context.Location = "HTML tag content"
 
-		// Extract special HTML tag context
-		if strings.Contains(fuzzValue, "<b/") {
-			tagValue := strings.TrimPrefix(fuzzValue, "<b/")
-			tagRegex := regexp.MustCompile(`(<b>` + regexp.QuoteMeta(tagValue) + `</b>)`)
-			matches := tagRegex.FindStringSubmatch(body)
-			if len(matches) > 0 {
-				context.Sample = d.truncateSample(matches[0])
-			}
-		}
+		// Extract special HTML tag context; fall back to the text around the
+		// raw `<b/marker` reflection.
+		tagValue := strings.TrimPrefix(fuzzValue, "<b/")
+		tagRegex := regexp.MustCompile(`(<b>` + regexp.QuoteMeta(tagValue) + `</b>)`)
+		context.Sample = d.extractContextSample(body, fuzzValue, tagRegex)
 
-		// Cache and return
-		d.reflectionCache[cacheKey] = context
 		return context
 	}
 
@@ -130,14 +137,12 @@ func (d *Detector) AnalyzeReflection(body, fuzzValue string) models.ReflectionCo
 		context.IsDangerous = true
 		context.Location = "Broken string quotes"
 
-		doubleQuoteRegex := regexp.MustCompile(`(["']admiralinjected["']{2})`)
+		doubleQuoteRegex := regexp.MustCompile(`(["']` + regexp.QuoteMeta(markerCore(fuzzValue)) + `["']{2})`)
 		matches := doubleQuoteRegex.FindStringSubmatch(body)
 		if len(matches) > 0 {
 			context.Sample = d.truncateSample(matches[0])
 		}
 
-		// Cache and return
-		d.reflectionCache[cacheKey] = context
 		return context
 	}
 
@@ -146,14 +151,12 @@ func (d *Detector) AnalyzeReflection(body, fuzzValue string) models.ReflectionCo
 		context.IsDangerous = true
 		context.Location = "Broken string quotes"
 
-		singleQuoteRegex := regexp.MustCompile(`(['"]admiralinjected['"]')`)
+		singleQuoteRegex := regexp.MustCompile(`(['"]` + regexp.QuoteMeta(markerCore(fuzzValue)) + `['"]')`)
 		matches := singleQuoteRegex.FindStringSubmatch(body)
 		if len(matches) > 0 {
 			context.Sample = d.truncateSample(matches[0])
 		}
 
-		// Cache and return
-		d.reflectionCache[cacheKey] = context
 		return context
 	}
 
@@ -164,8 +167,6 @@ func (d *Detector) AnalyzeReflection(body, fuzzValue string) models.ReflectionCo
 
 		context.Sample = d.extractContextSample(body, fuzzValue, templateSampleRegex(fuzzValue))
 
-		// Cache and return
-		d.reflectionCache[cacheKey] = context
 		return context
 	}
 
@@ -176,22 +177,18 @@ func (d *Detector) AnalyzeReflection(body, fuzzValue string) models.ReflectionCo
 
 		context.Sample = d.extractContextSample(body, fuzzValue, inputSampleRegex(fuzzValue))
 
-		// Cache and return
-		d.reflectionCache[cacheKey] = context
 		return context
 	}
 
 	// Default case - reflection exists but is not in a dangerous context
 	// Extract surrounding context for the reflection
 	index := strings.Index(body, fuzzValue)
-	if index > 0 {
+	if index >= 0 {
 		start := max(0, index-d.options.ContextSearchDepth)
 		end := min(len(body), index+len(fuzzValue)+d.options.ContextSearchDepth)
 		context.Sample = d.truncateSample(body[start:end])
 	}
 
-	// Cache and return
-	d.reflectionCache[cacheKey] = context
 	return context
 }
 
@@ -229,6 +226,12 @@ func (d *Detector) isInHTMLAttributeContext(body, fuzzValue string) bool {
 
 func (d *Detector) isInHTMLTagContext(body, fuzzValue string) bool {
 	if strings.Contains(fuzzValue, "<b/") {
+		// The raw `<b/marker` coming back unencoded means '<' survived:
+		// HTML injection. This is what an HTTP response actually contains;
+		// `<b>marker</b>` is only seen when something re-serialises the DOM.
+		if strings.Contains(body, fuzzValue) {
+			return true
+		}
 		tagPattern := `<b>` + strings.TrimPrefix(fuzzValue, "<b/") + `</b>`
 		return strings.Contains(body, tagPattern)
 	}
@@ -285,7 +288,7 @@ func (d *Detector) extractContextSample(body, fuzzValue string, regex *regexp.Re
 
 	// Fallback: extract surrounding context
 	index := strings.Index(body, fuzzValue)
-	if index > 0 {
+	if index >= 0 {
 		start := max(0, index-d.options.ContextSearchDepth)
 		end := min(len(body), index+len(fuzzValue)+d.options.ContextSearchDepth)
 		return d.truncateSample(body[start:end])
@@ -336,7 +339,9 @@ func (d *Detector) CheckCustomPatterns(body, fuzzValue string) (bool, string, st
 
 // ClearCache clears the reflection analysis cache
 func (d *Detector) ClearCache() {
+	d.cacheMu.Lock()
 	d.reflectionCache = make(map[string]models.ReflectionContext)
+	d.cacheMu.Unlock()
 }
 
 // Helper functions

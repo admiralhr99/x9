@@ -158,3 +158,57 @@ func TestCacheNoCollision(t *testing.T) {
 		t.Errorf("bodyB type = %q, want body (cache collision would return javascript)", b.Type)
 	}
 }
+
+// Regression: a raw `<b/marker` reflection (what an HTTP response actually
+// contains when '<' is not encoded) must be flagged as an HTML tag injection.
+func TestRawTagReflectionIsDangerous(t *testing.T) {
+	d := New()
+	body := `<html><body><p>Results for <b/admiralinjected</p></body></html>`
+	ctx := d.AnalyzeReflection(body, "<b/admiralinjected")
+	if ctx.Type != "html_tag" || !ctx.IsDangerous {
+		t.Fatalf("type=%q dangerous=%v, want html_tag/true", ctx.Type, ctx.IsDangerous)
+	}
+	if !strings.Contains(ctx.Sample, "<b/admiralinjected") {
+		t.Errorf("sample %q does not show the reflection", ctx.Sample)
+	}
+	// Encoded reflection stays a plain (non-dangerous) body reflection.
+	enc := d.AnalyzeReflection(`<p>Results for &lt;b/admiralinjected admiralinjected</p>`, "admiralinjected")
+	if enc.IsDangerous {
+		t.Errorf("encoded reflection flagged dangerous: %+v", enc)
+	}
+}
+
+// Regression: a reflection at offset 0 used to produce an empty sample.
+func TestSampleAtStartOfBody(t *testing.T) {
+	d := New()
+	ctx := d.AnalyzeReflection("mymarker plain text", "mymarker")
+	if ctx.Sample == "" {
+		t.Fatal("empty sample for reflection at index 0")
+	}
+}
+
+// Regression: quote-break samples used a hard-coded marker.
+func TestQuoteSampleCustomMarker(t *testing.T) {
+	d := New()
+	ctx := d.AnalyzeReflection(`resp = ""mymarker123"";`, `"mymarker123"`)
+	if ctx.Type != "double_quote" || !strings.Contains(ctx.Sample, "mymarker123") {
+		t.Fatalf("type=%q sample=%q", ctx.Type, ctx.Sample)
+	}
+}
+
+// The fuzzer shares one Detector across workers; run with -race.
+func TestAnalyzeReflectionConcurrent(t *testing.T) {
+	d := New()
+	done := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		go func(i int) {
+			defer func() { done <- struct{}{} }()
+			for j := 0; j < 50; j++ {
+				d.AnalyzeReflection(strings.Repeat("x", i*j)+"<b/m", "<b/m")
+			}
+		}(i)
+	}
+	for i := 0; i < 8; i++ {
+		<-done
+	}
+}
