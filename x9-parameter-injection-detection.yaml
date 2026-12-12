@@ -22,12 +22,36 @@ headless:
         args:
           duration: 2
 
-      # Execute JavaScript to search for reflections in the fully rendered DOM
-      - action: evaluate
+      # Search the fully rendered DOM for reflections. nuclei's "script"
+      # action takes a function expression and stores its return value
+      # (a string) under "name": "" when nothing is found, otherwise
+      # "x9-reflected|<pattern>|<context>".
+      - action: script
         name: dom_search
         args:
-          expression: |
-            (() => {
+          code: |
+            () => {
+              function getReflectionContext(pattern) {
+                // Try to determine the context of reflection
+                const htmlElements = document.querySelectorAll('*');
+                for (const el of htmlElements) {
+                  // Check attributes
+                  for (const attr of el.attributes) {
+                    if (attr.value.includes(pattern)) {
+                      return 'html_attribute (' + el.tagName.toLowerCase() + '.' + attr.name + ')';
+                    }
+                  }
+
+                  // Check text content
+                  if (el.textContent.includes(pattern) && el.children.length === 0) {
+                    return 'text_node (' + el.tagName.toLowerCase() + ')';
+                  }
+                }
+
+                // Default to body if specific context not found
+                return 'body';
+              }
+
               // Check for reflected values in rendered DOM
               const bodyContent = document.documentElement.innerHTML;
               const patterns = [
@@ -37,13 +61,13 @@ headless:
                 '"admiralinjected"',
                 "'admiralinjected'"
               ];
-              
-              for (let pattern of patterns) {
+
+              for (const pattern of patterns) {
                 if (bodyContent.includes(pattern)) {
-                  return { found: true, pattern: pattern, context: getReflectionContext(pattern) };
+                  return 'x9-reflected|' + pattern + '|' + getReflectionContext(pattern);
                 }
               }
-              
+
               // Check JavaScript context via properties defined in the window object
               const jsVars = Object.keys(window).filter(key => {
                 try {
@@ -53,54 +77,38 @@ headless:
                   return false;
                 }
               });
-              
+
               if (jsVars.length > 0) {
-                return { found: true, pattern: 'admiralinjected', context: 'javascript', variables: jsVars };
+                return 'x9-reflected|admiralinjected|javascript (' + jsVars.join(',') + ')';
               }
-              
-              function getReflectionContext(pattern) {
-                // Try to determine the context of reflection
-                const htmlElements = document.querySelectorAll('*');
-                for (let el of htmlElements) {
-                  // Check attributes
-                  for (let attr of el.attributes) {
-                    if (attr.value.includes(pattern)) {
-                      return `html_attribute (${el.tagName.toLowerCase()}.${attr.name})`;
-                    }
-                  }
-                  
-                  // Check text content
-                  if (el.textContent.includes(pattern) && el.children.length === 0) {
-                    return `text_node (${el.tagName.toLowerCase()})`;
-                  }
-                }
-                
-                // Default to body if specific context not found
-                return 'body';
-              }
-              
-              return { found: false };
-            })();
+
+              return '';
+            }
 
     matchers:
-      - type: dsl
+      - type: word
         name: reflected-in-dom
-        dsl:
-          - "dom_search.found == true"
-    
+        part: dom_search
+        words:
+          - "x9-reflected|"
+
     extractors:
-      - type: dsl
-        name: reflection-context
-        dsl:
-          - "dom_search.context"
-      
-      - type: dsl
+      - type: regex
         name: reflection-pattern
-        dsl:
-          - "dom_search.pattern"
+        part: dom_search
+        group: 1
+        regex:
+          - "x9-reflected\\|([^|]*)\\|"
+
+      - type: regex
+        name: reflection-context
+        part: dom_search
+        group: 1
+        regex:
+          - "x9-reflected\\|[^|]*\\|(.*)"
 
 # Also check HTTP response directly for cases where headless might miss something
-requests:
+http:
   - method: GET
     path:
       - "{{BaseURL}}"
@@ -152,6 +160,7 @@ requests:
     extractors:
       - type: regex
         name: reflected_parameter
+        group: 1
         regex:
-          - "\\?[^=]+=(.*admiralinjected[^&]*)"
+          - "[?&]([^=&\\s]+=[^&\\s]*admiralinjected[^&\\s]*)"
         part: request

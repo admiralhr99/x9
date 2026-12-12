@@ -51,12 +51,36 @@ headless:
         args:
           duration: 2
 
-      # Execute JavaScript to search for reflections in the fully rendered DOM
-      - action: evaluate
+      # Search the fully rendered DOM for reflections. nuclei's "script"
+      # action takes a function expression and stores its return value
+      # (a string) under "name": "" when nothing is found, otherwise
+      # "x9-reflected|<pattern>|<context>".
+      - action: script
         name: dom_search
         args:
-          expression: |
-            (() => {
+          code: |
+            () => {
+              function getReflectionContext(pattern) {
+                // Try to determine the context of reflection
+                const htmlElements = document.querySelectorAll('*');
+                for (const el of htmlElements) {
+                  // Check attributes
+                  for (const attr of el.attributes) {
+                    if (attr.value.includes(pattern)) {
+                      return 'html_attribute (' + el.tagName.toLowerCase() + '.' + attr.name + ')';
+                    }
+                  }
+
+                  // Check text content
+                  if (el.textContent.includes(pattern) && el.children.length === 0) {
+                    return 'text_node (' + el.tagName.toLowerCase() + ')';
+                  }
+                }
+
+                // Default to body if specific context not found
+                return 'body';
+              }
+
               // Check for reflected values in rendered DOM
               const bodyContent = document.documentElement.innerHTML;
               const patterns = [
@@ -66,13 +90,13 @@ headless:
                 '"admiralinjected"',
                 "'admiralinjected'"
               ];
-              
-              for (let pattern of patterns) {
+
+              for (const pattern of patterns) {
                 if (bodyContent.includes(pattern)) {
-                  return { found: true, pattern: pattern, context: getReflectionContext(pattern) };
+                  return 'x9-reflected|' + pattern + '|' + getReflectionContext(pattern);
                 }
               }
-              
+
               // Check JavaScript context via properties defined in the window object
               const jsVars = Object.keys(window).filter(key => {
                 try {
@@ -82,54 +106,38 @@ headless:
                   return false;
                 }
               });
-              
+
               if (jsVars.length > 0) {
-                return { found: true, pattern: 'admiralinjected', context: 'javascript', variables: jsVars };
+                return 'x9-reflected|admiralinjected|javascript (' + jsVars.join(',') + ')';
               }
-              
-              function getReflectionContext(pattern) {
-                // Try to determine the context of reflection
-                const htmlElements = document.querySelectorAll('*');
-                for (let el of htmlElements) {
-                  // Check attributes
-                  for (let attr of el.attributes) {
-                    if (attr.value.includes(pattern)) {
-                      return 'html_attribute (' + el.tagName.toLowerCase() + '.' + attr.name + ')';
-                    }
-                  }
-                  
-                  // Check text content
-                  if (el.textContent.includes(pattern) && el.children.length === 0) {
-                    return 'text_node (' + el.tagName.toLowerCase() + ')';
-                  }
-                }
-                
-                // Default to body if specific context not found
-                return 'body';
-              }
-              
-              return { found: false };
-            })();
+
+              return '';
+            }
 
     matchers:
-      - type: dsl
+      - type: word
         name: reflected-in-dom
-        dsl:
-          - "dom_search.found == true"
-    
+        part: dom_search
+        words:
+          - "x9-reflected|"
+
     extractors:
-      - type: dsl
-        name: reflection-context
-        dsl:
-          - "dom_search.context"
-      
-      - type: dsl
+      - type: regex
         name: reflection-pattern
-        dsl:
-          - "dom_search.pattern"
+        part: dom_search
+        group: 1
+        regex:
+          - "x9-reflected\\|([^|]*)\\|"
+
+      - type: regex
+        name: reflection-context
+        part: dom_search
+        group: 1
+        regex:
+          - "x9-reflected\\|[^|]*\\|(.*)"
 
 # Also check HTTP response directly for cases where headless might miss something
-requests:
+http:
   - method: GET
     path:
       - "{{BaseURL}}"
@@ -181,8 +189,9 @@ requests:
     extractors:
       - type: regex
         name: reflected_parameter
+        group: 1
         regex:
-          - "\\?[^=]+=(.*admiralinjected[^&]*)"
+          - "[?&]([^=&\\s]+=[^&\\s]*admiralinjected[^&\\s]*)"
         part: request`
 
 	err := os.WriteFile(filename, []byte(template), 0644)
@@ -216,33 +225,37 @@ headless:
 
       - action: waitload
 
-      # Execute JavaScript to check if we've been redirected to our domain
-      - action: evaluate
+      # Check whether the browser ended up on our domain. Compare the
+      # hostname, not the full URL: the URL still carries the injected
+      # https://admiral.com in its query string when no redirect happened.
+      - action: script
         name: redirect_check
         args:
-          expression: |
-            (() => {
-              const currentURL = window.location.href;
-              return {
-                current_url: currentURL,
-                is_redirected: currentURL.includes('admiral.com') || currentURL.includes('admiral.'),
-                hostname: window.location.hostname
-              };
-            })();
+          code: |
+            () => {
+              const host = window.location.hostname;
+              if (host === 'admiral.com' || host.endsWith('.admiral.com')) {
+                return 'x9-redirected|' + window.location.href;
+              }
+              return '';
+            }
 
     matchers:
-      - type: dsl
-        dsl:
-          - "redirect_check.is_redirected == true"
+      - type: word
+        part: redirect_check
+        words:
+          - "x9-redirected|"
 
     extractors:
-      - type: dsl
+      - type: regex
         name: redirect_url
-        dsl:
-          - "redirect_check.current_url"
+        part: redirect_check
+        group: 1
+        regex:
+          - "x9-redirected\\|(.*)"
 
 # Also check standard HTTP methods for redirects
-requests:
+http:
   - method: GET
     path:
       - "{{BaseURL}}"
@@ -273,11 +286,11 @@ requests:
     extractors:
       - type: regex
         name: redirect_parameter
+        group: 1
         regex:
-          - "\\?[^=]+=(https?%3A%2F%2Fadmiral\\.com[^&]*)"
-          - "\\?[^=]+=(https?://admiral\\.com[^&]*)"
-        part: request
-        condition: or`
+          - "[?&]([^=&\\s]+=https?%3A%2F%2Fadmiral\\.com[^&\\s]*)"
+          - "[?&]([^=&\\s]+=https?://admiral\\.com[^&\\s]*)"
+        part: request`
 
 	err := os.WriteFile(filename, []byte(template), 0644)
 	if err != nil {
@@ -301,7 +314,7 @@ info:
   description: Detects parameters vulnerable to SSRF
   tags: ssrf,x9
 
-requests:
+http:
   - raw:
       - |
         GET {{BaseURL}} HTTP/1.1
@@ -319,11 +332,11 @@ requests:
     extractors:
       - type: regex
         name: ssrf_parameter
+        group: 1
         regex:
-          - "\\?[^=]+=(https?%3A%2F%2Fadmiral\\.com[^&]*)"
-          - "\\?[^=]+=(https?://admiral\\.com[^&]*)"
-        part: request
-        condition: or`
+          - "[?&]([^=&\\s]+=https?%3A%2F%2Fadmiral\\.com[^&\\s]*)"
+          - "[?&]([^=&\\s]+=https?://admiral\\.com[^&\\s]*)"
+        part: request`
 
 	err := os.WriteFile(filename, []byte(template), 0644)
 	if err != nil {
