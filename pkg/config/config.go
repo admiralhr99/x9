@@ -80,9 +80,9 @@ func Parse() (*Config, error) {
 		flagSet.StringVarP(&config.ValueStrategy, "val-strategy", "vs", "suffix", "Value strategy: suffix, prefix, replace"),
 		flagSet.BoolVarP(&config.VerifyInjection, "verify", "vf", false, "Verify successful injections"),
 		flagSet.BoolVarP(&config.ExtractParams, "extract", "e", false, "Extract parameters from URLs and HTML forms"),
-		flagSet.IntVarP(&config.MaxDepth, "depth", "d", 1, "Maximum crawl depth for parameter discovery"),
+		flagSet.IntVarP(&config.MaxDepth, "depth", "d", 1, "Maximum crawl depth for parameter discovery (not implemented yet)"),
 		flagSet.BoolVarP(&config.SmartInjection, "smart", "sm", false, "Use smart injection techniques based on parameter type"),
-		flagSet.StringVarP(&config.ParamTypes, "param-types", "pt", "all", "Parameter types to test: hidden, reusable, normal, all"),
+		flagSet.StringVarP(&config.ParamTypes, "param-types", "pt", "all", "Parameter types to test: hidden, reusable, normal, external (from -p), all"),
 		flagSet.IntVarP(&config.DetectionSensitivity, "sensitivity", "sens", 5, "Detection sensitivity (1-10)"),
 		flagSet.StringVarP(&config.InjectPoint, "inject-point", "ip", "query", "Where to inject: query, body, json, header"),
 		flagSet.StringVarP(&config.Method, "method", "X", "", "HTTP method override (default GET for query/header, POST for body/json)"),
@@ -103,7 +103,7 @@ func Parse() (*Config, error) {
 		flagSet.IntVarP(&config.RateLimit, "rate-limit", "rl", 0, "Maximum requests per second (0 for unlimited)"),
 		flagSet.IntVarP(&config.RetryCount, "retry", "r", 1, "Number of times to retry failed requests"),
 		flagSet.IntVarP(&config.RetryWaitTime, "retry-wait", "rw", 2, "Seconds to wait between retries"),
-		flagSet.StringVarP(&config.FilterStatusCodes, "filter-status", "fs", "", "Filter results by status codes (e.g., 200,301-399)"),
+		flagSet.StringVarP(&config.FilterStatusCodes, "filter-status", "fs", "", "Filter results by status codes (e.g., 200,301-399) (not implemented yet)"),
 	)
 
 	// Output options
@@ -125,7 +125,7 @@ func Parse() (*Config, error) {
 	// Advanced options - add empty Options{} as the last parameter
 	flagSet.CreateGroup("advanced", "Advanced Options",
 		flagSet.StringSliceVarP(&config.DisabledChecks, "disable-checks", "dc", defaultDisabledChecks, "Disable specific checks (e.g., template_literal,input_value)", goflags.Options{}),
-		flagSet.StringVarP(&config.CustomPatterns, "custom-patterns", "cp", "", "File containing custom detection patterns"),
+		flagSet.StringVarP(&config.CustomPatterns, "custom-patterns", "cp", "", "File containing custom detection patterns (not implemented yet)"),
 		flagSet.IntVarP(&config.MaxSampleLength, "max-sample", "ms", 100, "Maximum length of reflection samples in output"),
 		flagSet.BoolVarP(&config.IgnoreDuplicates, "ignore-duplicates", "id", true, "Ignore duplicate URLs in results"),
 	)

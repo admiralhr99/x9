@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"fmt"
 	"os"
 	"strings"
 	"time"
@@ -63,6 +64,37 @@ func main() {
 		return
 	}
 
+	// -diff needs responses to compare, so it implies -vf.
+	if cfg.DiffDetect && !cfg.VerifyInjection {
+		gologger.Info().Msg("-diff requires sending requests; enabling -verify")
+		cfg.VerifyInjection = true
+	}
+
+	// Flags that are accepted but have no implementation yet: say so instead
+	// of silently ignoring them.
+	if cfg.MaxDepth != 1 {
+		gologger.Warning().Msg("-depth is not implemented yet; ignoring")
+	}
+	if cfg.CustomPatterns != "" {
+		gologger.Warning().Msg("-custom-patterns is not implemented yet; ignoring")
+	}
+	if cfg.FilterStatusCodes != "" {
+		gologger.Warning().Msg("-filter-status is not implemented yet; ignoring")
+	}
+
+	// Drop empty fuzz values (e.g. from a trailing comma): "" is contained in
+	// every response and would mark every request as reflected.
+	var fuzzValues []string
+	for _, v := range strings.Split(cfg.FuzzValues, ",") {
+		if v != "" {
+			fuzzValues = append(fuzzValues, v)
+		}
+	}
+	if len(fuzzValues) == 0 && cfg.UrlList != "" {
+		gologger.Fatal().Msg("No fuzz values given (-v)")
+		return
+	}
+
 	// Check for required arguments
 	if cfg.UrlList == "" && !cfg.GenerateNucleiTemplate {
 		gologger.Fatal().Msg("URL list file is required (-l) or use -nt to generate a template")
@@ -99,6 +131,8 @@ func main() {
 			return
 		}
 		defer fileWriter.Close()
+		fileWriter.SetIgnoreDuplicates(cfg.IgnoreDuplicates)
+		fileWriter.SetStatsOnly(cfg.StatsOnly)
 		writer = fileWriter
 
 		if !cfg.Silent && cfg.OutputFormat != "raw" {
@@ -106,11 +140,10 @@ func main() {
 		}
 	} else {
 		consoleWriter := output.NewConsoleWriter(cfg.Verbose)
-
-		// Set format for console writer if using raw output
-		if cfg.OutputFormat == "raw" {
-			consoleWriter.SetFormat(output.Format(cfg.OutputFormat))
-		}
+		consoleWriter.SetFormat(output.Format(cfg.OutputFormat))
+		consoleWriter.SetIgnoreDuplicates(cfg.IgnoreDuplicates)
+		consoleWriter.SetStatsOnly(cfg.StatsOnly)
+		defer consoleWriter.Close()
 
 		writer = consoleWriter
 	}
@@ -124,6 +157,10 @@ func main() {
 		Proxy:           cfg.Proxy,
 		Headers:         cfg.Headers,
 		Cookies:         cfg.Cookies,
+		UserAgent:       cfg.UserAgent,
+		RateLimit:       cfg.RateLimit,
+		Retries:         cfg.RetryCount,
+		RetryWait:       time.Duration(cfg.RetryWaitTime) * time.Second,
 	}
 	httpClient, err := client.New(clientOptions)
 	if err != nil {
@@ -145,7 +182,7 @@ func main() {
 	// Initialize fuzzer
 	gologger.Debug().Msg("Initializing fuzzer...")
 	fuzzOptions := fuzzer.FuzzOptions{
-		FuzzValues:           strings.Split(cfg.FuzzValues, ","),
+		FuzzValues:           fuzzValues,
 		GenerationStrategy:   cfg.GenerationStrategy,
 		ValueStrategy:        cfg.ValueStrategy,
 		VerifyInjection:      cfg.VerifyInjection,
@@ -158,6 +195,9 @@ func main() {
 		Method:               cfg.Method,
 		DiffDetect:           cfg.DiffDetect,
 		LearnRequests:        cfg.LearnRequests,
+		DisabledChecks:       cfg.DisabledChecks,
+		MaxSampleLength:      cfg.MaxSampleLength,
+		NoProgress:           cfg.NoProgress,
 	}
 	fuzz := fuzzer.New(httpClient, writer, fuzzOptions, stats)
 
@@ -219,6 +259,10 @@ func main() {
 	}
 }
 
+// maxLineSize caps a single input line (long wayback/gau URLs exceed the
+// scanner's 64KB default and would abort the run).
+const maxLineSize = 4 * 1024 * 1024
+
 // Load URLs from file
 func loadUrls(filename string) []string {
 	var scanner *bufio.Scanner
@@ -236,6 +280,7 @@ func loadUrls(filename string) []string {
 		defer file.Close()
 		scanner = bufio.NewScanner(file)
 	}
+	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
 
 	var urls []string
 	for scanner.Scan() {
@@ -275,6 +320,7 @@ func loadParameters(filename string) []string {
 
 	var parameters []string
 	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
 	for scanner.Scan() {
 		param := strings.TrimSpace(scanner.Text())
 		if param != "" && !strings.HasPrefix(param, "#") {
@@ -301,7 +347,8 @@ func printBanner() {
  Parameter Fuzzing Tool for Bug Bounty Hunters
  v` + version + `
 `
-	gologger.Print().Msgf("%s", banner)
+	// Banner goes to stderr; stdout carries results only.
+	fmt.Fprintln(os.Stderr, banner)
 	gologger.Info().Msgf("X9 version %s (build: %s, commit: %s)", version, buildNumber, commitHash)
 }
 
