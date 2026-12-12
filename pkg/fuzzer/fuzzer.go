@@ -317,6 +317,7 @@ func (f *Fuzzer) FuzzURL(urlStr string, parameters []string, includeOriginal boo
 		if reflected {
 			reflectionContext := f.detector.AnalyzeReflection(string(body), fuzzValue)
 			fuzzedURL.StatusCode = statusCode
+			fuzzedURL.ResponseSize = len(body)
 			fuzzedURL.ReflectionType = reflectionContext.Type
 			if reflectionContext.IsDangerous {
 				fuzzedURL.Type = "dangerous"
@@ -340,6 +341,7 @@ func (f *Fuzzer) FuzzURL(urlStr string, parameters []string, includeOriginal boo
 			if changed, reason := base.Compare(statusCode, len(body), injectedExtra); changed {
 				fuzzedURL.Type = "reacted"
 				fuzzedURL.StatusCode = statusCode
+				fuzzedURL.ResponseSize = len(body)
 				fuzzedURL.DiffReason = reason
 				f.stats.IncrementReactedURLs()
 				f.writer.Write(fuzzedURL)
@@ -351,6 +353,7 @@ func (f *Fuzzer) FuzzURL(urlStr string, parameters []string, includeOriginal boo
 			(fuzzedURL.ParameterType == "hidden" || fuzzedURL.ParameterType == "reusable") {
 			fuzzedURL.Type = "no-reflection"
 			fuzzedURL.StatusCode = statusCode
+			fuzzedURL.ResponseSize = len(body)
 			gologger.Debug().Msgf("No reflection for %s parameter: %s",
 				fuzzedURL.ParameterType, fuzzedURL.Parameter)
 			f.writer.Write(fuzzedURL)

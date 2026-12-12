@@ -124,8 +124,8 @@ func TestMethodOverrideQuery(t *testing.T) {
 	if methods["GET"] != 0 || methods["POST"] == 0 {
 		t.Fatalf("methods = %v, want POST only", methods)
 	}
-	if len(w.byType("dangerous")) != 1 {
-		t.Errorf("results = %+v", w.res)
+	if d := w.byType("dangerous"); len(d) != 1 || d[0].ResponseSize == 0 {
+		t.Errorf("results = %+v (want one dangerous result with ResponseSize set)", w.res)
 	}
 }
 
