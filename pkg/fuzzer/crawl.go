@@ -208,8 +208,8 @@ func (c *collector) done() page {
 // input URL, not a static file, and nothing that looks like it changes state.
 func crawlable(start *url.URL, link string) bool {
 	u, err := url.Parse(link)
-	if err != nil {
-		return false
+	if err != nil || (start.Scheme == "https" && u.Scheme != "https") {
+		return false // http would send headers and cookies unencrypted
 	}
 	// The server sees the decoded query: do=%64elete is do=delete.
 	query, err := url.QueryUnescape(u.RawQuery)
