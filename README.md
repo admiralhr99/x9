@@ -13,7 +13,6 @@ X9 is an advanced parameter discovery and fuzzing tool designed specifically for
 - **Nuclei Template Generation**: Creates Nuclei templates from your own `-v` payloads, using the same context checks as x9
 - **Custom Contexts**: Add your own reflection contexts as regexes (`-cp`)
 - **Large Inputs**: Streams the URL list, caps memory used for duplicate filtering, and can skip repeated endpoints (`-de`)
-- **Smart Injection**: Adapts fuzzing techniques based on parameter types
 - **Comprehensive Output**: Detailed reporting in multiple formats (URL, JSON, Nuclei)
 - **Statistics Tracking**: Monitors discovered parameters, vulnerabilities, and reflections
 
@@ -91,8 +90,8 @@ x9 -nt -v '<b/mymarker,"mymarker"'
 - `-vs, --val-strategy`: Value strategy: suffix, prefix, replace (default: suffix)
 - `-vf, --verify`: Verify successful injections
 - `-e, --extract`: Extract parameters from URLs and HTML forms
-- `-d, --depth`: Maximum crawl depth for parameter discovery (default: 1)
-- `-sm, --smart`: Use smart injection techniques based on parameter type
+- `-d, --depth`: Maximum crawl depth for parameter discovery (not implemented yet)
+- `-sm, --smart`: Also report hidden and reusable fields found with `-e` that are not reflected
 - `-pt, --param-types`: Parameter types to test: normal, reusable, hidden, external (every `-p` name), all (default: all)
 - `-rp, --reuse-params`: Also test each URL with the parameter names seen on other URLs of the same site
 - `-ck, --chunk`: Added parameters per request (default: 1). With `-vf`, a hit is re-tested one parameter at a time
