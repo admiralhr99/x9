@@ -32,7 +32,7 @@ var (
 
 func main() {
 	// Initialize logger with proper levels
-	gologger.DefaultLogger.SetMaxLevel(levels.LevelInfo)
+	gologger.DefaultLogger.SetMaxLevel(config.DefaultLogLevel)
 
 	// Parse configuration
 	cfg, err := config.Parse()

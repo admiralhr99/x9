@@ -64,6 +64,11 @@ type Config struct {
 	FilterStatusCodes string
 }
 
+// DefaultLogLevel shows info and warnings. gologger ranks Warning after Info,
+// so a maximum of LevelInfo hid every warning, including the summary's
+// "Potential vulnerabilities found".
+const DefaultLogLevel = levels.LevelWarning
+
 // Parse parses command line flags and returns a Config
 func Parse() (*Config, error) {
 	config := &Config{}
@@ -84,7 +89,7 @@ func Parse() (*Config, error) {
 		flagSet.BoolVarP(&config.VerifyInjection, "verify", "vf", false, "Verify successful injections"),
 		flagSet.BoolVarP(&config.ExtractParams, "extract", "e", false, "Extract parameters from URLs and HTML forms"),
 		flagSet.IntVarP(&config.MaxDepth, "depth", "d", 1, "Maximum crawl depth for parameter discovery (not implemented yet)"),
-		flagSet.BoolVarP(&config.SmartInjection, "smart", "sm", false, "Use smart injection techniques based on parameter type"),
+		flagSet.BoolVarP(&config.SmartInjection, "smart", "sm", false, "Also report hidden and reusable fields found with -e that are not reflected"),
 		flagSet.StringVarP(&config.ParamTypes, "param-types", "pt", "all", "Parameter types to test: normal, reusable, hidden, external (all -p names), all"),
 		flagSet.BoolVarP(&config.ReuseParams, "reuse-params", "rp", false, "Also test each URL with the parameter names seen on other URLs of the same site"),
 		flagSet.IntVarP(&config.ChunkSize, "chunk", "ck", 1, "Added parameters per request; a hit is re-tested one parameter at a time with -vf"),
@@ -148,7 +153,7 @@ func Parse() (*Config, error) {
 	} else if config.Verbose {
 		gologger.DefaultLogger.SetMaxLevel(levels.LevelVerbose)
 	} else {
-		gologger.DefaultLogger.SetMaxLevel(levels.LevelInfo)
+		gologger.DefaultLogger.SetMaxLevel(DefaultLogLevel)
 	}
 
 	return config, nil
