@@ -12,14 +12,18 @@ import (
 	"time"
 
 	"github.com/projectdiscovery/rod"
+	"github.com/projectdiscovery/rod/lib/cdp"
 	"github.com/projectdiscovery/rod/lib/proto"
 )
 
 const (
 	maxSourceBytes = 10 << 20 // per page, like the HTTP client
 	maxScriptBytes = 64 << 20 // per page, all scripts together
-	maxRequests    = 1000     // recorded request URLs per page
-	maxURLLength   = 8 << 10
+	// One script comes in one message, and one above 64 MB breaks the
+	// connection to the browser. JSON can take six bytes per character.
+	maxOneScript = 10 << 20
+	maxRequests  = 1000 // recorded request URLs per page
+	maxURLLength = 8 << 10
 )
 
 // pixel is a transparent 1x1 GIF, the answer to every image request.
@@ -50,7 +54,7 @@ type Script struct{ URL, Source string }
 type loading struct {
 	b     *Browser
 	page  *rod.Page
-	host  string
+	url   *url.URL
 	login *url.Userinfo // for the proxy
 	frame proto.PageFrameID
 
@@ -61,7 +65,8 @@ type loading struct {
 	pending map[proto.NetworkRequestID]bool
 	changed time.Time // last sign of activity
 	asked   map[proto.FetchRequestID]bool
-	held    int // requests waiting for Throttle
+	held    int  // requests waiting for Throttle
+	reading bool // the server's HTML is being taken from the browser
 }
 
 func (b *Browser) render(engine *rod.Browser, u *url.URL) (*Page, error) {
@@ -70,7 +75,7 @@ func (b *Browser) render(engine *rod.Browser, u *url.URL) (*Page, error) {
 	loadCtx, stopLoading := context.WithCancel(ctx)
 	defer stopLoading()
 	l := &loading{
-		b: b, host: u.Hostname(),
+		b: b, url: u,
 		pending: make(map[proto.NetworkRequestID]bool), asked: make(map[proto.FetchRequestID]bool),
 	}
 	go l.clock(ctx, stopLoading, cancel)
@@ -91,6 +96,8 @@ func (b *Browser) render(engine *rod.Browser, u *url.URL) (*Page, error) {
 		return nil, fmt.Errorf("the page redirects to another host: %s", l.left())
 	case loadCtx.Err() != nil:
 		return nil, fmt.Errorf("no response within %s", b.opts.Timeout)
+	case errors.Is(err, cdp.ErrMessageTooLarge) && l.isReading():
+		return nil, errTooLarge
 	case err != nil:
 		return nil, err
 	case res.IsDownload:
@@ -154,13 +161,9 @@ func (l *loading) prepare(u *url.URL) error {
 			return err
 		}
 	}
-	for _, c := range l.b.cookies {
-		err := proto.NetworkSetCookies{Cookies: []*proto.NetworkCookieParam{{
-			Name: c[0], Value: c[1], URL: u.Scheme + "://" + u.Host, Path: "/",
-			Secure: strings.HasPrefix(c[0], "__Secure-") || strings.HasPrefix(c[0], "__Host-"),
-		}}}.Call(l.page)
-		if err != nil {
-			return fmt.Errorf("cookie %q: %w", c[0], err)
+	for _, c := range l.b.cookiesFor(u) {
+		if err := (proto.NetworkSetCookies{Cookies: []*proto.NetworkCookieParam{c}}).Call(l.page); err != nil {
+			return fmt.Errorf("cookie %q: %w", c.Name, err)
 		}
 	}
 	// Handlers that call the browser run on their own: the events arrive one
@@ -191,6 +194,37 @@ func (l *loading) prepare(u *url.URL) error {
 	return nil
 }
 
+// cookiesFor returns the user's cookies for the page u. Those of an https page
+// are never sent unencrypted.
+func (b *Browser) cookiesFor(u *url.URL) []*proto.NetworkCookieParam {
+	var out []*proto.NetworkCookieParam
+	for _, c := range b.cookies {
+		out = append(out, &proto.NetworkCookieParam{
+			Name: c[0], Value: c[1], URL: u.Scheme + "://" + u.Host, Path: "/",
+			Secure: u.Scheme == "https" || strings.HasPrefix(c[0], "__Secure-") || strings.HasPrefix(c[0], "__Host-"),
+		})
+	}
+	return out
+}
+
+// sameOrigin reports whether a request of page may carry the user's headers:
+// same scheme, host and port, or the usual upgrade from http to https.
+func sameOrigin(page, request *url.URL) bool {
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		return map[string]string{"http": "80", "https": "443"}[u.Scheme]
+	}
+	if !strings.EqualFold(page.Hostname(), request.Hostname()) {
+		return false
+	}
+	if page.Scheme == "http" && request.Scheme == "https" {
+		return port(page) == "80" && port(request) == "443"
+	}
+	return page.Scheme == request.Scheme && port(page) == port(request)
+}
+
 func (l *loading) track(id proto.NetworkRequestID, open bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -208,6 +242,12 @@ func (l *loading) hold(n int) {
 	defer l.mu.Unlock()
 	l.held += n
 	l.changed = time.Now()
+}
+
+func (l *loading) isReading() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.reading
 }
 
 func (l *loading) left() string {
@@ -239,7 +279,7 @@ func (l *loading) forward(e *proto.FetchRequestPaused, main bool) error {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return proto.FetchContinueRequest{RequestID: e.RequestID}.Call(l.page) // data:, blob:
 	}
-	own := strings.EqualFold(u.Hostname(), l.host)
+	own := strings.EqualFold(u.Hostname(), l.url.Hostname())
 	icon := e.ResourceType == proto.NetworkResourceTypeOther && iconRegex.MatchString(u.Path)
 
 	l.mu.Lock()
@@ -270,7 +310,7 @@ func (l *loading) forward(e *proto.FetchRequestPaused, main bool) error {
 		l.hold(-1)
 	}
 	next := proto.FetchContinueRequest{RequestID: e.RequestID, InterceptResponse: main}
-	if own && len(l.b.opts.Headers) > 0 {
+	if len(l.b.opts.Headers) > 0 && sameOrigin(l.url, u) {
 		next.Headers = l.headers(e.Request.Headers)
 	}
 	return next.Call(l.page)
@@ -298,8 +338,12 @@ func (l *loading) keepSource(e *proto.FetchRequestPaused) {
 	if status >= 300 && status < 400 {
 		return // a redirect has no body to read
 	}
+	l.mu.Lock()
+	l.reading = true
+	l.mu.Unlock()
 	var source string
-	if res, err := (proto.FetchGetResponseBody{RequestID: e.RequestID}).Call(l.page); err == nil {
+	res, err := (proto.FetchGetResponseBody{RequestID: e.RequestID}).Call(l.page)
+	if err == nil {
 		source = res.Body
 		if res.Base64Encoded {
 			raw, _ := base64.StdEncoding.DecodeString(res.Body)
@@ -308,6 +352,7 @@ func (l *loading) keepSource(e *proto.FetchRequestPaused) {
 	}
 	l.mu.Lock()
 	l.out.URL, l.out.Status, l.out.Source = e.Request.URL, status, source[:min(len(source), maxSourceBytes)]
+	l.reading = err != nil
 	l.mu.Unlock()
 }
 
@@ -427,7 +472,7 @@ func (l *loading) sources() (out []Script, skipped int) {
 		if s.Hash != "" && seen[s.Hash+s.URL] {
 			continue
 		}
-		if s.Length != nil && size+*s.Length > maxScriptBytes {
+		if s.Length != nil && (*s.Length > maxOneScript || size+*s.Length > maxScriptBytes) {
 			skipped++
 			continue
 		}

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"runtime"
 	"sort"
 	"strings"
@@ -169,4 +170,22 @@ func TestPageCacheStaysSmall(t *testing.T) {
 		t.Errorf("cache of %d pages holds %d KB", count, grown>>10)
 	}
 	runtime.KeepAlive(f)
+}
+
+func TestUnsafeLinksAreFoundWhenEncoded(t *testing.T) {
+	start, _ := url.Parse("https://t.example/")
+	for link, want := range map[string]bool{
+		"https://t.example/list?do=show":        true,
+		"https://t.example/list?q=100%25":       true,
+		"https://t.example/list?do=delete":      false,
+		"https://t.example/list?do=%64elete":    false,
+		"https://t.example/list?do=log%2Dout":   false,
+		"https://t.example/%6Cogout":            false,
+		"https://t.example/list?do=%zz&a=%64el": false, // not decodable
+		"https://t.example/list?do=Log+out":     false,
+	} {
+		if got := crawlable(start, link); got != want {
+			t.Errorf("crawlable(%s) = %v", link, got)
+		}
+	}
 }

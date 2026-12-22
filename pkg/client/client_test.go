@@ -146,3 +146,49 @@ func TestIdentity(t *testing.T) {
 		t.Errorf("-H User-Agent: got %v, %q", headers, ua)
 	}
 }
+
+// Headers given with -H hold API keys and tokens: they must not follow a
+// redirect to another site or to an unencrypted connection.
+func TestRedirectsDropCustomHeaders(t *testing.T) {
+	var got http.Header
+	record := func(w http.ResponseWriter, r *http.Request) { got = r.Header.Clone() }
+	plain := httptest.NewServer(http.HandlerFunc(record))
+	defer plain.Close()
+	redirect := func(to string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/end" {
+				record(w, r)
+				return
+			}
+			http.Redirect(w, r, to, http.StatusFound)
+		}
+	}
+	otherSite := httptest.NewServer(redirect(strings.Replace(plain.URL, "127.0.0.1", "localhost", 1)))
+	defer otherSite.Close()
+	sameSite := httptest.NewServer(redirect("/end"))
+	defer sameSite.Close()
+	downgrade := httptest.NewTLSServer(redirect(plain.URL))
+	defer downgrade.Close()
+
+	c, err := New(Options{Timeout: 5, FollowRedirects: true, SkipSSLVerify: true, Headers: "X-Api-Key: secret, Authorization: token", Cookies: "sid=1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, url string
+		keep      bool
+	}{{"same site", sameSite.URL, true}, {"other site", otherSite.URL, false}, {"https to http", downgrade.URL, false}} {
+		got = nil
+		if _, _, _, err := c.Get(tc.url); err != nil {
+			t.Fatal(tc.name, err)
+		}
+		for _, h := range []string{"X-Api-Key", "Authorization", "Cookie"} {
+			if (got.Get(h) != "") != tc.keep {
+				t.Errorf("%s: %s = %q", tc.name, h, got.Get(h))
+			}
+		}
+		if got.Get("User-Agent") == "" || got.Get("Accept-Language") == "" {
+			t.Errorf("%s: ordinary headers are gone: %v", tc.name, got)
+		}
+	}
+}

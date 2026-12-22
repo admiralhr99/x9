@@ -43,6 +43,8 @@ func TestValidate(t *testing.T) {
 		{"-ip typo", func(c *Config) { c.InjectPoint = "cookie" }, false},
 		{"browser path", func(c *Config) { c.Headless, c.BrowserPath = true, "/usr/bin/chromium" }, true},
 		{"browser path without -headless", func(c *Config) { c.BrowserPath = "/usr/bin/chromium" }, false},
+		{"no sandbox", func(c *Config) { c.Headless, c.NoSandbox = true, true }, true},
+		{"no sandbox without -headless", func(c *Config) { c.NoSandbox = true }, false},
 		{"depth 0", func(c *Config) { c.MaxDepth = 0 }, false},
 	} {
 		cfg := validConfig()

@@ -230,6 +230,9 @@ func main() {
 		gologger.Fatal().Msgf("Error opening URL list: %s", err)
 		return
 	}
+	if cfg.NoSandbox {
+		gologger.Warning().Msg("-no-sandbox: pages run without the browser's sandbox; only read sites you trust")
+	}
 	var renderer fuzzer.Renderer
 	cleanup := removeList
 	if cfg.Headless {
@@ -377,6 +380,7 @@ func startBrowser(cfg *config.Config, c *client.Client) (*browser.Browser, error
 		Headers:       headers,
 		Cookies:       cfg.Cookies,
 		SkipSSLVerify: cfg.SkipSSLVerify,
+		NoSandbox:     cfg.NoSandbox,
 		Timeout:       max(minRenderTime, time.Duration(cfg.RequestTimeout)*time.Second),
 		MaxTabs:       min(max(cfg.Concurrency, 1), maxTabs),
 		Throttle:      c.Wait,

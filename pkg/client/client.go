@@ -84,6 +84,9 @@ func New(options Options) (*Client, error) {
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
 
+	// Headers that can identify the user. Set below, before the first request.
+	credentials := []string{"Authorization", "Cookie"}
+
 	// Create HTTP client with custom settings
 	httpClient := &http.Client{
 		Transport: transport,
@@ -94,6 +97,13 @@ func New(options Options) (*Client, error) {
 			}
 			if len(via) >= 10 {
 				return fmt.Errorf("too many redirects")
+			}
+			if !keepsCredentials(via[0].URL, req.URL) {
+				// net/http only does this for some headers, and not when a
+				// redirect leaves https.
+				for _, name := range credentials {
+					req.Header.Del(name)
+				}
 			}
 			return nil
 		},
@@ -130,6 +140,14 @@ func New(options Options) (*Client, error) {
 		}
 	}
 
+	for _, name := range custom {
+		switch http.CanonicalHeaderKey(name) {
+		case "User-Agent", "Accept", "Accept-Language":
+		default:
+			credentials = append(credentials, name)
+		}
+	}
+
 	c := &Client{
 		client:    httpClient,
 		headers:   headers,
@@ -142,6 +160,16 @@ func New(options Options) (*Client, error) {
 		c.limiter = &limiter{interval: time.Second / time.Duration(options.RateLimit)}
 	}
 	return c, nil
+}
+
+// keepsCredentials reports whether a redirect may carry the user's headers and
+// cookies: to the same host or a subdomain of it, and not from https to http.
+func keepsCredentials(from, to *url.URL) bool {
+	if from.Scheme == "https" && to.Scheme != "https" {
+		return false
+	}
+	a, b := strings.ToLower(from.Hostname()), strings.ToLower(to.Hostname())
+	return a == b || strings.HasSuffix(b, "."+a)
 }
 
 // setHeader sets a request header. Host has to go on req.Host: net/http
