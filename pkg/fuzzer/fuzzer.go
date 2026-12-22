@@ -28,17 +28,20 @@ type FuzzOptions struct {
 	ExtractParams        bool
 	ParamTypes           string
 	SmartInjection       bool
-	DetectionSensitivity int      // 1-10 scale for detection sensitivity
-	ConcurrentScans      int      // Number of concurrent scans
-	InjectPoint          string   // query, body, json, header
-	Method               string   // HTTP method override
-	DiffDetect           bool     // detect response changes without reflection
-	LearnRequests        int      // baseline learning requests per URL
-	DisabledChecks       []string // detector checks to skip (-dc)
-	MaxSampleLength      int      // max reflection sample length (-ms)
-	NoProgress           bool     // disable progress reporting (-np)
-	ReuseParams          bool     // also test names seen on other URLs of the site (-rp)
-	ChunkSize            int      // added parameters per request; <=1 means one (-ck)
+	DetectionSensitivity int          // 1-10 scale for detection sensitivity
+	ConcurrentScans      int          // Number of concurrent scans
+	InjectPoint          string       // query, body, json, header
+	Method               string       // HTTP method override
+	DiffDetect           bool         // detect response changes without reflection
+	LearnRequests        int          // baseline learning requests per URL
+	DisabledChecks       []string     // detector checks to skip (-dc)
+	MaxSampleLength      int          // max reflection sample length (-ms)
+	NoProgress           bool         // disable progress reporting (-np)
+	ReuseParams          bool         // also test names seen on other URLs of the site (-rp)
+	ChunkSize            int          // added parameters per request; <=1 means one (-ck)
+	StatusFilter         StatusFilter // response statuses to report; empty means all (-fs)
+	CrawlDepth           int          // -e: 1 reads the page itself, 2 also the pages it links to (-d)
+	Renderer             Renderer     // reads pages with a browser for -e (-headless); nil reads the plain HTML
 	// CustomPatterns are extra detector contexts, name -> regex with FUZZ (-cp).
 	CustomPatterns map[string]string
 }
@@ -50,17 +53,17 @@ const maxConsecutiveErrors = 3
 
 // Fuzzer represents a parameter fuzzer
 type Fuzzer struct {
-	client          *client.Client
-	extractor       *extractor.HTMLExtractor
-	detector        *detector.Detector
-	writer          output.Writer
-	options         FuzzOptions
-	stats           *models.Stats
-	parameterCache  map[string][]models.ParameterInfo // Cache discovered parameters
-	cacheMu         sync.Mutex                        // Guards parameterCache (shared by workers)
-	registry        *siteRegistry                     // parameter names seen per site
-	concurrentLimit chan struct{}                     // Semaphore for limiting concurrency
-	wg              sync.WaitGroup                    // WaitGroup for tracking goroutines
+	client    *client.Client
+	extractor *extractor.HTMLExtractor
+	detector  *detector.Detector
+	writer    output.Writer
+	options   FuzzOptions
+	stats     *models.Stats
+	pages     *pageCache     // pages read by -e
+	unstable  sync.Map       // pages confirm warned about
+	registry  *siteRegistry  // parameter names seen per site
+	slots     chan struct{}  // one per request in flight (-c)
+	wg        sync.WaitGroup // WaitGroup for tracking goroutines
 }
 
 // New creates a new Fuzzer with default options
@@ -83,21 +86,21 @@ func New(httpClient *client.Client, writer output.Writer, options FuzzOptions, s
 	}
 
 	// Set up concurrency
-	concurrentLimit := make(chan struct{}, 10) // Default to 10
+	slots := make(chan struct{}, 10) // Default to 10
 	if options.ConcurrentScans > 0 {
-		concurrentLimit = make(chan struct{}, options.ConcurrentScans)
+		slots = make(chan struct{}, options.ConcurrentScans)
 	}
 
 	return &Fuzzer{
-		client:          httpClient,
-		extractor:       extractor.NewHTMLExtractor(),
-		detector:        detector.NewWithOptions(detectorOptions),
-		writer:          writer,
-		options:         options,
-		stats:           stats,
-		parameterCache:  make(map[string][]models.ParameterInfo),
-		registry:        newSiteRegistry(),
-		concurrentLimit: concurrentLimit,
+		client:    httpClient,
+		extractor: extractor.NewHTMLExtractor(),
+		detector:  detector.NewWithOptions(detectorOptions),
+		writer:    writer,
+		options:   options,
+		stats:     stats,
+		pages:     newPageCache(),
+		registry:  newSiteRegistry(),
+		slots:     slots,
 	}
 }
 
@@ -146,73 +149,22 @@ func (f *Fuzzer) FuzzURL(urlStr string, parameters []string, includeOriginal boo
 	// Extract additional parameters if configured
 	var discoveredParams []models.ParameterInfo
 
-	// Check if we have cached parameters for this domain
-	domainKey := parsedURL.Hostname()
-	f.cacheMu.Lock()
-	cachedParams, hasCached := f.parameterCache[domainKey]
-	f.cacheMu.Unlock()
-
 	if f.options.ExtractParams {
-		if hasCached {
-			// Use cached parameters instead of making a new request
-			discoveredParams = cachedParams
-			gologger.Debug().Msgf("Using %d cached parameters for %s", len(cachedParams), domainKey)
-		} else {
-			// Get the page content to extract parameters. A failed fetch only
-			// skips extraction; the URL's own and wordlist params still run.
-			_, body, statusCode, err := f.client.Get(urlStr)
-			if err != nil {
-				gologger.Warning().Msgf("Error fetching URL %s for extraction: %s", urlStr, err)
-			} else if statusCode >= 200 && statusCode < 500 {
-				// Extract hidden inputs
-				hiddenParams := f.extractor.ExtractHiddenParameters(string(body), urlStr)
-				for _, param := range hiddenParams {
-					f.stats.AddParameter(param.Name, "hidden", urlStr)
-					discoveredParams = append(discoveredParams, param)
-				}
-
-				// Extract all parameters
-				allParams := f.extractor.ExtractParameters(string(body), urlStr)
-				for _, param := range allParams {
-					f.stats.AddParameter(param.Name, param.Type, urlStr)
-
-					// Only add if not already in discovered params
-					isDuplicate := false
-					for _, existing := range discoveredParams {
-						if existing.Name == param.Name {
-							isDuplicate = true
-							break
-						}
-					}
-
-					if !isDuplicate {
-						discoveredParams = append(discoveredParams, param)
-					}
-				}
-
-				// Cache the discovered parameters for this domain
-				f.cacheMu.Lock()
-				f.parameterCache[domainKey] = discoveredParams
-				f.cacheMu.Unlock()
-
-				gologger.Debug().Msgf("Discovered and cached %d parameters from %s", len(discoveredParams), urlStr)
-			}
-		}
+		discoveredParams = f.discover(parsedURL)
 	}
 
 	paramsToFuzz := f.buildParamList(parsedURL, existingParams, discoveredParams, parameters)
-
-	// Apply smart injection if enabled
-	if f.options.SmartInjection {
-		paramsToFuzz = f.applySmartInjection(paramsToFuzz)
-	}
 
 	// Generate fuzzed requests based on the injection point (and -ck).
 	byName := make(map[string]models.ParameterInfo, len(paramsToFuzz))
 	for _, p := range paramsToFuzz {
 		byName[p.Name] = p
 	}
-	fuzzedURLs := f.generate(parsedURL, paramsToFuzz)
+	size := f.options.ChunkSize
+	if size > 1 && f.sendsRequests() {
+		size = f.fitChunk(parsedURL, min(size, len(paramsToFuzz)))
+	}
+	fuzzedURLs := f.generate(parsedURL, paramsToFuzz, size)
 	for i := range fuzzedURLs {
 		if p, ok := byName[fuzzedURLs[i].Parameter]; ok {
 			fuzzedURLs[i].ParameterSource = p.SourceType
@@ -225,52 +177,100 @@ func (f *Fuzzer) FuzzURL(urlStr string, parameters []string, includeOriginal boo
 	// Learn a response baseline once per URL for diff detection.
 	var base *baseline.Baseline
 	if f.options.VerifyInjection && f.options.DiffDetect {
-		if b, err := f.learnBaseline(parsedURL); err != nil {
+		release := f.acquire()
+		b, err := f.learnBaseline(parsedURL)
+		release()
+		if err != nil {
 			gologger.Debug().Msgf("Baseline learning failed for %s: %s", urlStr, err)
 		} else {
 			base = b
 		}
 	}
 
-	// Process fuzzed requests
-	consecutiveErrs := 0
-	for _, fuzzedURL := range fuzzedURLs {
-		if !f.options.VerifyInjection {
+	// Without -vf or -fs nothing needs a response: the URLs are the result.
+	if !f.sendsRequests() {
+		for _, fuzzedURL := range fuzzedURLs {
 			fuzzedURL.Type = "fuzzed"
 			f.writer.Write(fuzzedURL)
-			continue
 		}
-
-		res, err := f.evaluate(fuzzedURL, base)
-		if err != nil {
-			gologger.Debug().Msgf("Error making request to %s: %s", fuzzedURL.URL, err)
-			if isNetworkError(err) {
-				consecutiveErrs++
-				if consecutiveErrs >= maxConsecutiveErrors {
-					gologger.Warning().Msgf("Skipping rest of %s after %d consecutive network errors: %s", urlStr, consecutiveErrs, err)
-					return err
-				}
-			}
-			continue
-		}
-		consecutiveErrs = 0
-
-		if len(res.ChunkParams) > 1 && isFinding(res.Type) {
-			f.splitChunk(parsedURL, res, byName, base)
-			continue
-		}
-		if res.Type != "" {
-			f.report(res)
-		}
+		return nil
 	}
+	return f.sendAll(parsedURL, fuzzedURLs, byName, base)
+}
 
-	return nil
+// sendsRequests reports whether the generated requests are sent, not just listed.
+func (f *Fuzzer) sendsRequests() bool {
+	return f.options.VerifyInjection || len(f.options.StatusFilter) > 0
+}
+
+// acquire waits for a request slot and returns the function that frees it.
+// Slots are what -c limits: requests in flight, across all URLs. Never acquire
+// a second one while holding one.
+func (f *Fuzzer) acquire() (release func()) {
+	f.slots <- struct{}{}
+	return func() { <-f.slots }
+}
+
+// sendAll sends a page's requests concurrently and reports the results. It
+// stops early, returning the error, once maxConsecutiveErrors requests in a
+// row fail on the network.
+func (f *Fuzzer) sendAll(page *url.URL, requests []models.FuzzResult, byName map[string]models.ParameterInfo, base *baseline.Baseline) error {
+	var (
+		wg          sync.WaitGroup
+		mu          sync.Mutex // guards the two below
+		consecutive int
+		fatal       error
+	)
+	for _, r := range requests {
+		release := f.acquire()
+		mu.Lock()
+		stop := fatal != nil
+		mu.Unlock()
+		if stop {
+			release()
+			break
+		}
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer release()
+
+			res, err := f.evaluate(page, r, byName, base)
+			if err != nil {
+				gologger.Debug().Msgf("Error making request to %s: %s", r.URL, err)
+				if !isNetworkError(err) {
+					return
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				consecutive++
+				if consecutive >= maxConsecutiveErrors && fatal == nil {
+					fatal = err
+					gologger.Warning().Msgf("Skipping rest of %s after %d consecutive network errors: %s", page, consecutive, err)
+				}
+				return
+			}
+			mu.Lock()
+			consecutive = 0
+			mu.Unlock()
+
+			if len(res.ChunkParams) > 1 && isFinding(res.Type) {
+				f.splitChunk(page, res, byName, base)
+			} else if res.Type != "" {
+				f.report(res)
+			}
+		}()
+	}
+	wg.Wait()
+	return fatal
 }
 
 // evaluate sends one request and classifies the response: "dangerous" or
 // "reflected" (payload came back), "reacted" (-diff: response changed without
-// reflection), "no-reflection" (-sm), or "" when there is nothing to report.
-func (f *Fuzzer) evaluate(r models.FuzzResult, base *baseline.Baseline) (models.FuzzResult, error) {
+// reflection), "no-reflection" (-sm), "fuzzed" (only -fs needed the response),
+// or "" when there is nothing to report.
+func (f *Fuzzer) evaluate(page *url.URL, r models.FuzzResult, byName map[string]models.ParameterInfo, base *baseline.Baseline) (models.FuzzResult, error) {
 	_, body, statusCode, err := f.sendFuzz(r)
 	if err != nil {
 		return r, err
@@ -278,6 +278,10 @@ func (f *Fuzzer) evaluate(r models.FuzzResult, base *baseline.Baseline) (models.
 	sb := string(body)
 	r.StatusCode = statusCode
 	r.ResponseSize = len(body)
+	if !f.options.VerifyInjection {
+		r.Type = "fuzzed"
+		return r, nil
+	}
 
 	// Check for reflection first.
 	if reflected, fuzzValue := f.detector.DetectReflection(sb, f.options.FuzzValues); reflected {
@@ -295,7 +299,7 @@ func (f *Fuzzer) evaluate(r models.FuzzResult, base *baseline.Baseline) (models.
 	// No reflection: diff detection can still flag an accepted parameter.
 	if base != nil {
 		echoed := len(body) - echoFreeLen(sb, r)
-		if changed, reason := base.Compare(statusCode, len(body), echoed); changed {
+		if changed, reason := base.Compare(statusCode, len(body), echoed); changed && f.confirm(page, r, byName, base) {
 			r.Type = "reacted"
 			r.DiffReason = reason
 			return r, nil
@@ -320,8 +324,13 @@ func isFinding(t string) bool {
 	return t == "dangerous" || t == "reflected" || t == "reacted"
 }
 
-// report counts a result in the stats and writes it.
+// report counts a result in the stats and writes it, unless -fs drops it. The
+// filter runs here, not on the raw response, because a chunk's status can
+// differ from that of its parameters sent alone.
 func (f *Fuzzer) report(r models.FuzzResult) {
+	if !f.options.StatusFilter.Match(r.StatusCode) {
+		return
+	}
 	switch r.Type {
 	case "dangerous":
 		f.stats.IncrementVulnerableURLs()
@@ -347,7 +356,7 @@ func (f *Fuzzer) splitChunk(page *url.URL, chunk models.FuzzResult, byName map[s
 		f.stats.IncrementTotalInjections(len(singles))
 		for _, s := range singles {
 			s.ParameterSource = p.SourceType
-			res, err := f.evaluate(s, base)
+			res, err := f.evaluate(page, s, byName, base)
 			if err != nil {
 				gologger.Debug().Msgf("Error re-testing %s from a chunk: %s", name, err)
 				continue
@@ -450,21 +459,17 @@ func isNetworkError(err error) bool {
 }
 
 // randomParam returns an unlikely-to-exist parameter name.
-func randomParam() string {
-	const letters = "abcdefghijklmnopqrstuvwxyz0123456789"
-	b := make([]byte, 10)
-	for i := range b {
-		b[i] = letters[rand.Intn(len(letters))]
-	}
-	return "x9" + string(b)
-}
+func randomParam() string { return randomName(12) }
 
-// Apply smart injection strategies based on parameter types
-func (f *Fuzzer) applySmartInjection(params []models.ParameterInfo) []models.ParameterInfo {
-	// This would customize the injection strategy based on parameter type
-	// For now, just keep the original parameters
-	gologger.Debug().Msgf("Applying smart injection to %d parameters", len(params))
-	return params
+// randomName returns an unlikely-to-exist parameter name of length n, or of 3
+// if n is less.
+func randomName(n int) string {
+	const letters = "abcdefghijklmnopqrstuvwxyz0123456789"
+	b := []byte("x9")
+	for len(b) < max(n, 3) {
+		b = append(b, letters[rand.Intn(len(letters))])
+	}
+	return string(b)
 }
 
 // FuzzURLs performs fuzzing on multiple URLs concurrently. Every URL's
@@ -488,7 +493,7 @@ func (f *Fuzzer) FuzzURLs(urls []string, parameters []string, includeOriginal bo
 // list.
 func (f *Fuzzer) FuzzStream(urlChan <-chan string, total int, parameters []string, includeOriginal bool) {
 	// Create worker pool based on concurrency setting
-	workerCount := cap(f.concurrentLimit)
+	workerCount := cap(f.slots)
 	gologger.Info().Msgf("Starting %d concurrent workers", workerCount)
 
 	// Progress tracking
@@ -533,9 +538,6 @@ func (f *Fuzzer) FuzzStream(urlChan <-chan string, total int, parameters []strin
 			defer f.wg.Done()
 
 			for urlStr := range urlChan {
-				// Acquire a slot in the concurrency limiter
-				f.concurrentLimit <- struct{}{}
-
 				// Process the URL
 				err := f.FuzzURL(urlStr, parameters, includeOriginal)
 				if err != nil {
@@ -547,9 +549,6 @@ func (f *Fuzzer) FuzzStream(urlChan <-chan string, total int, parameters []strin
 				processedCount++
 				f.stats.IncrementProcessedURLs()
 				progressMutex.Unlock()
-
-				// Release the concurrency slot
-				<-f.concurrentLimit
 			}
 		}(i)
 	}

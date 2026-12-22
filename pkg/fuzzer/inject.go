@@ -33,8 +33,12 @@ func generateInjectionRequests(parsedURL *url.URL, params []models.ParameterInfo
 	baseURL := parsedURL.String()
 	var results []models.FuzzResult
 	for _, p := range params {
+		original, ok := existing[p.Name]
+		if !ok {
+			original = p.Value
+		}
 		for _, fuzz := range fuzzValues {
-			value := applyValueStrategy(existing[p.Name], fuzz, valueStrategy)
+			value := applyValueStrategy(original, fuzz, valueStrategy)
 			r := models.FuzzResult{
 				URL:           baseURL,
 				Parameter:     p.Name,

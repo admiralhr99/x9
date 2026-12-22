@@ -1,6 +1,7 @@
 package detector
 
 import (
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -341,5 +342,29 @@ func TestCustomPatternContext(t *testing.T) {
 	opts2.DisabledChecks["html_comment"] = true
 	if ctx := NewWithOptions(opts2).AnalyzeReflection(body, "x9mark"); ctx.IsDangerous {
 		t.Errorf("-dc html_comment ignored: %+v", ctx)
+	}
+}
+
+// Regression: a mistyped -dc name disabled nothing and said nothing.
+func TestUnknownChecks(t *testing.T) {
+	custom := map[string]string{"mine": "x=FUZZ"}
+	if got := UnknownChecks([]string{"template_literal", " input_value ", "mine", ""}, custom); len(got) != 0 {
+		t.Errorf("valid names reported: %v", got)
+	}
+	if got := UnknownChecks([]string{"javascript", "templte_literal"}, custom); len(got) != 1 || got[0] != "templte_literal" {
+		t.Errorf("got %v", got)
+	}
+	// Every name in CheckNames must really switch a check off.
+	src, err := os.ReadFile("detector.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range CheckNames {
+		if !strings.Contains(string(src), `isCheckDisabled("`+name+`")`) {
+			t.Errorf("%q is listed but never checked", name)
+		}
+	}
+	if n := strings.Count(string(src), `isCheckDisabled("`); n != len(CheckNames) {
+		t.Errorf("%d checks in the detector, %d listed", n, len(CheckNames))
 	}
 }
