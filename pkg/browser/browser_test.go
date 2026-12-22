@@ -279,12 +279,24 @@ func TestRenderErrors(t *testing.T) {
 	if p := render(t, b, s.URL+"/boom"); p.Status != 500 || !strings.Contains(p.all(), "on_error_page") {
 		t.Errorf("error page: %+v", p)
 	}
-	if _, err := New(Options{Path: "/no/such/chrome"}); err == nil || !strings.Contains(err.Error(), "/no/such/chrome") {
+	if _, err := New(Options{Path: "/no/such/chrome", NoSandbox: true}); err == nil || !strings.Contains(err.Error(), "/no/such/chrome") {
 		t.Errorf("missing browser: %v", err)
 	}
 }
 
 // A page whose script never returns cannot be read, but what the server sent can.
+// Sites use "debugger" statements to hinder inspection.
+func TestDebuggerStatementsDoNotStopThePage(t *testing.T) {
+	parallel(t)
+	s := serve(t, map[string]string{"/": `<body><script>
+		setInterval("debugger", 50);
+		debugger;
+		document.body.innerHTML = '<input name="after_' + 'debugger">';</script>`}, nil)
+	if p := render(t, start(t, Options{}), s.URL+"/"); len(p.Documents) == 0 || !strings.Contains(p.Documents[0].HTML, `<input name="after_debugger">`) {
+		t.Errorf("the page stopped: %+v", p.Documents)
+	}
+}
+
 func TestScriptThatNeverReturns(t *testing.T) {
 	parallel(t)
 	s := serve(t, map[string]string{"/": `<input name="sent"><script>while (true) {}</script>`, "/ok": `<input name="ok">`}, nil)

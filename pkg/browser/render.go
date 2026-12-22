@@ -174,6 +174,9 @@ func (l *loading) prepare(u *url.URL) error {
 			ok := e.Type == proto.PageDialogTypeAlert || e.Type == proto.PageDialogTypeBeforeunload
 			go func() { _ = proto.PageHandleJavaScriptDialog{Accept: ok}.Call(l.page) }()
 		},
+		// Older browsers (seen with Chromium 131) stop at "debugger" statements
+		// all the same, and sites use them to hinder inspection.
+		func(e *proto.DebuggerPaused) { go func() { _ = proto.DebuggerResume{}.Call(l.page) }() },
 		func(e *proto.FetchRequestPaused) { go l.request(e) },
 		func(e *proto.FetchAuthRequired) { go l.auth(e) },
 		func(e *proto.DebuggerScriptParsed) {

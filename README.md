@@ -175,7 +175,7 @@ Many sites send an almost empty page and build everything with JavaScript. With 
 - all JavaScript the page loaded: files, inline code, modules, `eval` and `blob:` code. Names come from URLs in strings, `searchParams.get("name")` calls and the form fields that React or Vue code creates, so forms that are not shown yet are found too. Scripts from other domains count as well, because many sites keep their code on a separate CDN, except those of well-known services such as Google Tag Manager
 - the URLs the page requested in the background
 
-It needs Chrome, Chromium or Edge; x9 never downloads a browser. Only reading pages uses it: fuzzing requests are sent the normal way and are as fast as without it.
+It needs Chrome, Chromium or Edge; x9 never downloads a browser. Use a current version: old ones do not hand out shadow DOM (seen with Chromium 131), so fields in it are missed. Only reading pages uses it: fuzzing requests are sent the normal way and are as fast as without it.
 
 - `-H`, `-C`, `-ua`, `-x`, `-k` and `-rl` apply to the browser too. Headers only go to the page's own scheme, host and port, and cookies to its host, not to the CDNs and trackers it loads. Cookies of an https page are never sent over http. A custom `Host` header and a SOCKS proxy with a login are not possible.
 - Each page starts with empty storage and only the `-C` cookies. It cannot leave its host, open windows or download files. Images, fonts and media are not requested, `confirm()` and `prompt()` are cancelled, and x9 clicks nothing and submits no forms.
