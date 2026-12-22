@@ -2,13 +2,23 @@ package models
 
 // FuzzResult represents the result of a fuzzing operation
 type FuzzResult struct {
-	URL            string `json:"url"`
-	Type           string `json:"type"` // dangerous, reflected, no-reflection, fuzzed, original
-	Parameter      string `json:"parameter"`
-	ParameterType  string `json:"parameter_type"` // hidden, reusable, normal
-	ReflectionType string `json:"reflection_type,omitempty"`
-	StatusCode     int    `json:"status_code,omitempty"`
-	ResponseSize   int    `json:"response_size,omitempty"`
+	URL           string `json:"url"`
+	Type          string `json:"type"` // dangerous, reflected, no-reflection, fuzzed, original
+	Parameter     string `json:"parameter"`
+	ParameterType string `json:"parameter_type"` // hidden, reusable, normal (or mixed for a chunk)
+	// ParameterSource is where the name came from: query, form, javascript,
+	// url, wordlist (-p) or site (another URL of the site, -rp).
+	ParameterSource string `json:"parameter_source,omitempty"`
+	// Payload is the -v value injected, before any -vs suffix/prefix.
+	Payload string `json:"payload,omitempty"`
+	// ChunkParams lists the parameters sent together in one request (-ck);
+	// Parameter then holds them comma-joined.
+	ChunkParams    []string `json:"chunk_params,omitempty"`
+	ReflectionType string   `json:"reflection_type,omitempty"`
+	// Sample is the response text around the reflection, capped by -ms.
+	Sample       string `json:"sample,omitempty"`
+	StatusCode   int    `json:"status_code,omitempty"`
+	ResponseSize int    `json:"response_size,omitempty"`
 
 	// How the request was sent. Empty Method means a GET with the payload in
 	// the query string (the default); these describe body/header injection.

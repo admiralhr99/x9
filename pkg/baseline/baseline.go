@@ -63,9 +63,10 @@ func (b *Baseline) add(p Probe) {
 func (b *Baseline) bandWidth() int { return b.MaxLen - b.MinLen }
 
 // Compare reports whether a response differs from the baseline. injectedExtra
-// is the number of bytes the injected value itself contributed to the body
-// (occurrences × value length); it is subtracted from bodyLen so that a merely
-// reflected payload is not mistaken for a structural change. The length check
+// is the number of bytes that only echo the request itself (its query string
+// or injected pair); it is subtracted from bodyLen so that an endpoint echoing
+// its own URL is not mistaken for a structural change. Probe lengths passed to
+// Learn must have the same echo removed. The length check
 // requires the adjusted length to fall outside the learned band widened by the
 // band's own width, so natural variance never flags on its own.
 func (b *Baseline) Compare(status, bodyLen, injectedExtra int) (bool, string) {

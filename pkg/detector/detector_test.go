@@ -254,3 +254,92 @@ func TestCustomPatternInvalidRegexNoPanic(t *testing.T) {
 		t.Fatalf("ok=%v name=%q", ok, name)
 	}
 }
+
+// Regression: the context regexes used a greedy `.*` around the marker, so on
+// minified (single-line) HTML a reflection in plain text was reported as a
+// dangerous javascript/html_attribute context just because an unrelated
+// `var a="` or `href="` appeared earlier on the line and a quote later.
+func TestMinifiedTextReflectionNotDangerous(t *testing.T) {
+	d := New()
+	bodies := map[string]string{
+		"js var before": `<script>var cfg="x";</script><p>You searched for "admiralinjected"</p><a href="/about">About</a>`,
+		"attr before":   `<a href="/">Home</a><p>You searched for "admiralinjected"</p><a href="/about">About</a>`,
+		"input before":  `<input value="x"><p>for "admiralinjected"</p><a href="/about">About</a>`,
+		"js object":     `<script>x={"k":"v"};</script><p>"admiralinjected"</p><a href="/">`,
+	}
+	d.SetSensitivity(10) // also exercise the event-handler and JS object patterns
+	for name, body := range bodies {
+		ctx := d.AnalyzeReflection(body, `"admiralinjected"`)
+		if ctx.IsDangerous {
+			t.Errorf("%s: text reflection flagged dangerous as %q (sample %q)", name, ctx.Type, ctx.Sample)
+		}
+	}
+}
+
+// The bounded patterns must still catch real breakouts on a single line.
+func TestMinifiedRealContextsStillDangerous(t *testing.T) {
+	d := New()
+	cases := []struct{ name, body, fuzz, want string }{
+		{"attr breakout", `<a href="/">Home</a><input name="q" value="foo"admiralinjected""><a href="/x">`, `"admiralinjected"`, "html_attribute"},
+		{"js string breakout", `<p>hi</p><script>var q="foo"admiralinjected"";</script><a href="/x">`, `"admiralinjected"`, "javascript"},
+		{"js string with other quote", `<script>let s="it's <b/zz9";</script>`, "<b/zz9", "javascript"},
+		{"attr with other quote", `<img alt="it's 'zz9'">`, "'zz9'", "html_attribute"},
+	}
+	for _, c := range cases {
+		ctx := d.AnalyzeReflection(c.body, c.fuzz)
+		if ctx.Type != c.want || !ctx.IsDangerous {
+			t.Errorf("%s: type=%q dangerous=%v, want %q", c.name, ctx.Type, ctx.IsDangerous, c.want)
+		}
+		if !strings.Contains(ctx.Sample, c.fuzz) {
+			t.Errorf("%s: sample %q does not show the reflection", c.name, ctx.Sample)
+		}
+	}
+}
+
+func TestParseCustomPatterns(t *testing.T) {
+	good := "# comment\n\njson_value: \"[\\w-]+\"\\s*:\\s*\"[^\"]*FUZZ\n data_attr : data-[\\w-]+=\"[^\"]*FUZZ\n"
+	p, err := ParseCustomPatterns(strings.NewReader(good))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p) != 2 || p["data_attr"] != `data-[\w-]+="[^"]*FUZZ` {
+		t.Errorf("patterns = %q", p)
+	}
+	for name, bad := range map[string]string{
+		"no colon":    "json_value FUZZ",
+		"no FUZZ":     "x: <div",
+		"bad regex":   "x: (FUZZ",
+		"space name":  "a b: FUZZ",
+		"duplicate":   "x: aFUZZ\nx: bFUZZ",
+		"empty regex": "x:   ",
+	} {
+		if _, err := ParseCustomPatterns(strings.NewReader(bad)); err == nil {
+			t.Errorf("%s: %q accepted", name, bad)
+		}
+	}
+}
+
+// Custom patterns mark a reflection the built-in checks call plain body text.
+func TestCustomPatternContext(t *testing.T) {
+	body := `<p>hi</p><!-- debug q=x9mark -->`
+	if ctx := New().AnalyzeReflection(body, "x9mark"); ctx.IsDangerous {
+		t.Fatalf("built-in checks already flag the comment: %+v", ctx)
+	}
+
+	opts := DefaultDetectorOptions()
+	opts.CustomPatterns = map[string]string{
+		"html_comment": `<!--[^>]*FUZZ`,
+		"z_any":        `FUZZ`, // also matches; html_comment wins by name order
+	}
+	ctx := NewWithOptions(opts).AnalyzeReflection(body, "x9mark")
+	if ctx.Type != "custom:html_comment" || !ctx.IsDangerous || ctx.Sample != "<!-- debug q=x9mark" {
+		t.Errorf("ctx = %+v", ctx)
+	}
+
+	opts2 := DefaultDetectorOptions()
+	opts2.CustomPatterns = map[string]string{"html_comment": `<!--[^>]*FUZZ`}
+	opts2.DisabledChecks["html_comment"] = true
+	if ctx := NewWithOptions(opts2).AnalyzeReflection(body, "x9mark"); ctx.IsDangerous {
+		t.Errorf("-dc html_comment ignored: %+v", ctx)
+	}
+}

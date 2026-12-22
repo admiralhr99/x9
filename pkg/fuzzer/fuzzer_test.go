@@ -167,3 +167,49 @@ func TestDeadHostCutoff(t *testing.T) {
 		t.Fatalf("injections = %d", got)
 	}
 }
+
+// Regression: -diff flagged every parameter on pages that echo the request
+// query (pagination/sort links, form actions). The baseline probes use a
+// 12-char name and value "1", so the echoed query had a different length for
+// every real parameter and payload.
+func TestDiffIgnoresQueryEcho(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `<a href="/s?%s&amp;page=2">next</a> <a href="/s?%s">sort</a>`,
+			strings.ReplaceAll(r.URL.RawQuery, "&", "&amp;"), r.URL.RawQuery)
+		if r.URL.Query().Get("debug") != "" {
+			fmt.Fprint(w, "plus a lot of extra debug output here")
+		}
+	}))
+	defer srv.Close()
+
+	for _, gs := range []string{"combine", "add", "replace"} {
+		f, w := newTestFuzzer(t, FuzzOptions{VerifyInjection: true, DiffDetect: true, GenerationStrategy: gs})
+		if err := f.FuzzURL(srv.URL+"/s?q=foo&lang=en", []string{"user", "debug", "foo"}, false); err != nil {
+			t.Fatal(err)
+		}
+		reacted := w.byType("reacted")
+		if len(reacted) != 1 || reacted[0].Parameter != "debug" {
+			var got []string
+			for _, r := range reacted {
+				got = append(got, r.Parameter+" ("+r.DiffReason+")")
+			}
+			t.Errorf("%s: reacted = %v, want only debug", gs, got)
+		}
+	}
+}
+
+// Regression: the detector computed a context sample (sized by -ms) but it was
+// never copied onto the result, so -ms had no visible effect.
+func TestResultCarriesSample(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "<p>%s</p>", r.URL.Query().Get("q"))
+	}))
+	defer srv.Close()
+
+	f, w := newTestFuzzer(t, FuzzOptions{VerifyInjection: true, MaxSampleLength: 200})
+	f.FuzzURL(srv.URL+"/p", []string{"q"}, false)
+	d := w.byType("dangerous")
+	if len(d) != 1 || !strings.Contains(d[0].Sample, "<b/x9mark") {
+		t.Fatalf("results = %+v, want one dangerous result with a sample", w.res)
+	}
+}

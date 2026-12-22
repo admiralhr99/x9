@@ -5,10 +5,14 @@ X9 is an advanced parameter discovery and fuzzing tool designed specifically for
 ## Features
 
 - **Smart Parameter Discovery**: Extracts parameters from HTML forms, JavaScript code, and URLs
-- **Parameter Type Classification**: Categorizes parameters as hidden, reusable, or normal
+- **Parameter Type Classification**: Labels every tested parameter normal, reusable or hidden, per site, from the whole input list
+- **Parameter Reuse**: Optionally tests each URL with the parameter names seen elsewhere on the same site (`-rp`)
+- **Chunking**: Packs several added parameters into one request and re-tests hits one at a time (`-ck`)
 - **Multiple Fuzzing Strategies**: Combine, replace, or add parameters with customizable values
 - **Injection Verification**: Automatically verifies successful injections and identifies dangerous reflections
-- **Nuclei Template Generation**: Creates ready-to-use Nuclei templates for further validation
+- **Nuclei Template Generation**: Creates Nuclei templates from your own `-v` payloads, using the same context checks as x9
+- **Custom Contexts**: Add your own reflection contexts as regexes (`-cp`)
+- **Large Inputs**: Streams the URL list, caps memory used for duplicate filtering, and can skip repeated endpoints (`-de`)
 - **Smart Injection**: Adapts fuzzing techniques based on parameter types
 - **Comprehensive Output**: Detailed reporting in multiple formats (URL, JSON, Nuclei)
 - **Statistics Tracking**: Monitors discovered parameters, vulnerabilities, and reflections
@@ -56,9 +60,23 @@ x9 -l urls.txt -p params.txt -vf -ip header
 # length) without reflecting — catches hidden params like debug=1, admin=1
 x9 -l urls.txt -p params.txt -vf -diff
 
+# Also test every URL with the parameter names seen on the site's other URLs
+x9 -l urls.txt -p params.txt -rp -vf
+
+# Send 20 added parameters per request; a hit is re-tested one parameter at a
+# time so the result names the parameter responsible
+x9 -l urls.txt -p params.txt -ck 20 -vf
+
+# Large passive lists: test only one URL per host + path + parameter names
+cat gau.txt | x9 -l - -de -p params.txt -vf
+
+# Extra reflection contexts from a file
+x9 -l urls.txt -p params.txt -vf -cp patterns.txt
+
 # Generate Nuclei templates (x9-injection-detection.yaml, x9-open-redirect-detection.yaml)
-# They include a headless check, so run nuclei with -headless
+# from the -v values. They include a headless check, so run nuclei with -headless
 x9 -nt
+x9 -nt -v '<b/mymarker,"mymarker"'
 ```
 
 ### Command Line Options
@@ -75,12 +93,21 @@ x9 -nt
 - `-e, --extract`: Extract parameters from URLs and HTML forms
 - `-d, --depth`: Maximum crawl depth for parameter discovery (default: 1)
 - `-sm, --smart`: Use smart injection techniques based on parameter type
-- `-pt, --param-types`: Parameter types to test: hidden, reusable, normal, all (default: all)
+- `-pt, --param-types`: Parameter types to test: normal, reusable, hidden, external (every `-p` name), all (default: all)
+- `-rp, --reuse-params`: Also test each URL with the parameter names seen on other URLs of the same site
+- `-ck, --chunk`: Added parameters per request (default: 1). With `-vf`, a hit is re-tested one parameter at a time
 - `-sens, --sensitivity`: Detection sensitivity (1-10) (default: 5)
 - `-ip, --inject-point`: Where to inject the payload: `query` (default), `body`, `json`, `header`
 - `-X, --method`: HTTP method override (default: GET for query/header, POST for body/json)
 - `-diff, --diff-detect`: Flag parameters that change the response (status or length) even without reflection (implies `-vf`)
 - `-lr, --learn-requests`: Baseline learning requests per URL for `-diff` (default: 6)
+
+#### Advanced Options
+- `-de, --dedupe-endpoints`: Test only the first URL per host, path and parameter names
+- `-cp, --custom-patterns`: File of extra reflection contexts (see [Custom Patterns](#custom-patterns))
+- `-dc, --disable-checks`: Reflection checks to turn off, comma separated (e.g. `template_literal,input_value`, or a custom pattern name)
+- `-ms, --max-sample`: Maximum length of reflection samples in output (default: 100)
+- `-id, --ignore-duplicates`: Ignore duplicate results (default: true)
 
 #### Configuration Options
 - `-c, --concurrency`: Number of concurrent requests (default: 10)
@@ -90,6 +117,9 @@ x9 -nt
 - `-x, --proxy`: Proxy URL (e.g., http://127.0.0.1:8080)
 - `-H, --headers`: Custom headers as key:value separated by comma
 - `-C, --cookies`: Cookies as key=value separated by semicolon
+- `-ua, --user-agent`: Custom User-Agent string
+- `-rl, --rate-limit`: Maximum requests per second (default: 0, unlimited)
+- `-r, --retry` / `-rw, --retry-wait`: Retries for failed requests and seconds between them (default: 1 / 2)
 
 #### Output Options
 Results are printed to stdout (logs go to stderr), so `-s` still prints results and output can be piped. Use `-R` for bare URLs.
@@ -98,15 +128,55 @@ Results are printed to stdout (logs go to stderr), so `-s` still prints results 
 - `-V, --verbose`: Verbose output
 - `-io, --include-original`: Include original URLs in output
 - `-s, --silent`: Silent mode, only output results
-- `-nt, --nuclei-template`: Generate Nuclei template for verification
+- `-nt, --nuclei-template`: Generate Nuclei templates from the `-v` values
+- `-np, --no-progress`: Disable progress reporting
+- `-so, --stats-only`: Only show statistics
+
+With `-fmt json` each result carries `parameter_type`, `parameter_source` (query, form, javascript, url, wordlist, site), the `payload`, and for a chunk the `chunk_params` sent together.
 
 ## Parameter Types
 
-X9 classifies parameters into three categories:
+Before fuzzing, x9 reads the whole input list once and records which parameter names each site (host and port) uses. Every parameter tested on a page is then labelled relative to that page:
 
-1. **Hidden Parameters**: Parameters not directly visible in the web application
-2. **Reusable Parameters**: Parameters used in other pages of the web application
-3. **Normal Parameters**: Parameters that stick to the pages normally
+1. **Normal**: used by this page: in the URL's own query string, or a form field on this page (`-e`).
+2. **Reusable**: seen elsewhere on the same site: in another input URL, a page fetched for another URL, or a link or JavaScript key (`-e`). A `-p` name that the site uses somewhere is reusable too.
+3. **Hidden**: not visible in normal use: an `<input type="hidden">` field (`-e`), or a `-p` name never seen anywhere on the site.
+
+Names never cross sites: a parameter seen on `a.example` says nothing about `b.example`.
+
+`-rp` adds every name seen on the site to each of its URLs, so `/search?q=` is also tried with the `redirect` and `next` parameters that another page of the same site uses. `-pt` limits testing to some types, e.g. `-pt hidden,reusable`; `-pt external` still selects every `-p` name.
+
+## Chunking
+
+The URL's own parameters are always changed one at a time, so pages that need all their parameters keep loading. Added parameters (`-p`, `-rp`, `-e`) can be packed: `-ck 20` sends 20 of them per request, all with the same payload, which cuts the request count about 20 times for large wordlists. With `-vf`, a request that reflects or reacts is re-tested one parameter at a time and each responsible parameter is reported; if none does it alone, the chunk itself is reported. Without `-vf` the chunked URLs are printed as they are.
+
+Very long URLs can be rejected by servers (often around 8 KB), so keep chunks moderate.
+
+## Custom Patterns
+
+`-cp` adds reflection contexts that the built-in checks don't know. The file has one `name: regex` per line; `FUZZ` stands for the injected value and is required. Blank lines and lines starting with `#` are ignored. Patterns use Go (RE2) syntax.
+
+```text
+# reflection inside an HTML comment
+html_comment: <!--[^>]*FUZZ
+# reflection inside a <style> block
+css_value: <style[^>]*>[^<]*FUZZ
+```
+
+A match is reported as dangerous with the reflection type `custom:<name>`. Built-in checks run first; custom patterns are tried in name order. `-dc <name>` turns one off. A malformed file stops x9 with the line number of the problem.
+
+## Large Inputs
+
+The URL list (file or stdin) is read twice as a stream, once to learn every site's parameter names and once to fuzz, so it never has to fit in memory; stdin is spooled to a temporary file that is removed when the run finishes or is interrupted. The duplicate filter stores 8-byte hashes and resets after 2 million results. `-de` keeps only the first URL per host, path and parameter names, which removes most of the repetition in passive sources such as wayback data (`?id=1`, `?id=2`, ...).
+
+## Nuclei Templates
+
+`x9 -nt` writes two templates based on `-v`:
+
+- `x9-injection-detection.yaml` for the reflection payloads. Its HTTP matchers are x9's own context checks (a tag payload such as `<b/marker`, or a payload unencoded inside a JavaScript string or an HTML attribute value), so an encoded reflection does not match. Its headless check looks in the rendered DOM for an element or attribute named after the marker, which only a payload that broke out of its context creates.
+- `x9-open-redirect-detection.yaml` for the host of a URL given with `-v` (e.g. `-v https://redirect.example`); `example.com` when there is none. Use a domain you control.
+
+Generate templates with the same `-v` you fuzz with, and run nuclei with `-headless`. When you give nuclei its targets with `-l` or `-u` from a script or CI job, add `-no-stdin`: it also reads targets from stdin and can wait forever on one that stays open. Piping x9 into nuclei is not affected.
 
 ## Injection Strategies
 
@@ -139,12 +209,32 @@ x9 -l urls.txt -c 40 -v '<b/admiralinjected,"admiralinjected"' -gs combine -vs s
 ### Finding Open Redirect Vulnerabilities
 
 ```bash
-x9 -l urls.txt -c 40 -v 'https://admiral.com' -gs combine -vs replace -p redirect-params.txt -vf -R | nuclei -headless -t x9-open-redirect-detection.yaml -silent
+# The template follows -v, so generate it with the same redirect target
+x9 -nt -v 'https://redirect.example'
+# No -vf here: a redirect is seen by nuclei, not as a reflection
+x9 -l urls.txt -c 40 -v 'https://redirect.example' -gs combine -vs replace -p redirect-params.txt -R | nuclei -headless -t x9-open-redirect-detection.yaml -silent
 ```
+
+## Known Limitations
+
+- Requests are built with Go's `url.Values`, which re-encodes and sorts the query. Pages that depend on exact parameter order or encoding (e.g. signed URLs) may not load the same way.
+- The `template_literal` check is a loose heuristic; turn it off with `-dc template_literal` if it is noisy.
+- A reflection inside an HTML comment, `<textarea>` or `<title>` can still be reported as `html_tag`, because the detector does not model those contexts.
+- `-diff` removes echoes of the request from the response before comparing lengths, but a page that echoes only the parameter name can still look "reacted".
+
+## Responsible Use
+
+x9 sends real requests to the hosts you give it. Use it only against targets you are allowed to test: assets in scope of a bug bounty program, or systems you own or have written permission to test. Testing systems without permission is illegal in most countries.
+
+- Read the program's rules first, and respect its scope, exclusions and any rate limits. Use `-rl` to cap requests per second and `-c` to lower concurrency.
+- If the program asks researchers to identify their traffic, add the header it requires with `-H` (e.g. `-H 'X-Bug-Bounty: yourname'`).
+- The payloads are harmless markers that only show whether input is reflected; x9 does not try to exploit what it finds. Confirm and report findings by hand, following the program's disclosure policy.
+
+The authors are not responsible for misuse of this tool.
 
 ## License
 
-MIT License
+MIT License, see [LICENSE](LICENSE).
 
 ## Author
 

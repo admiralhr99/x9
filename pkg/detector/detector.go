@@ -1,8 +1,12 @@
 package detector
 
 import (
+	"bufio"
+	"fmt"
 	"hash/fnv"
+	"io"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,6 +50,9 @@ type Detector struct {
 	// one Detector across all workers, so access is guarded by cacheMu.
 	cacheMu         sync.Mutex
 	reflectionCache map[string]models.ReflectionContext
+	// customRegex caches compiled custom patterns per name and fuzz value
+	// (FUZZ is replaced by the value, so each pair is its own regex).
+	customRegex sync.Map
 }
 
 // New creates a new Detector with default options
@@ -187,6 +194,15 @@ func (d *Detector) analyzeReflection(body, fuzzValue string) models.ReflectionCo
 		return context
 	}
 
+	// User-defined contexts (-cp) are checked after the built-in ones.
+	if ok, name, sample := d.CheckCustomPatterns(body, fuzzValue); ok {
+		context.Type = "custom:" + name
+		context.IsDangerous = true
+		context.Location = "custom pattern " + name
+		context.Sample = sample
+		return context
+	}
+
 	// Default case - reflection exists but is not in a dangerous context
 	// Extract surrounding context for the reflection
 	index := strings.Index(body, fuzzValue)
@@ -202,33 +218,19 @@ func (d *Detector) analyzeReflection(body, fuzzValue string) models.ReflectionCo
 // Helper methods to check different contexts
 
 func (d *Detector) isInJavaScriptContext(body, fuzzValue string) bool {
-	// Regular expression check
-	jsVarPattern := `(?:var|let|const)\s+\w+\s*=\s*['"].*` + regexp.QuoteMeta(fuzzValue) + `.*['"]`
-	jsVarRegex := regexp.MustCompile(jsVarPattern)
-
-	// Additional checks for JavaScript context based on sensitivity
-	if d.options.Sensitivity > 7 {
-		// More aggressive checks for higher sensitivity
-		jsObjPattern := `[{,]\s*["'][\w-]+["']\s*:\s*["'].*` + regexp.QuoteMeta(fuzzValue) + `.*["']`
-		jsObjRegex := regexp.MustCompile(jsObjPattern)
-		return jsVarRegex.MatchString(body) || jsObjRegex.MatchString(body)
+	if jsSampleRegex(fuzzValue).MatchString(body) {
+		return true
 	}
-
-	return jsVarRegex.MatchString(body)
+	// More aggressive check (object literal values) at higher sensitivity
+	return d.options.Sensitivity > 7 && jsObjectRegex(fuzzValue).MatchString(body)
 }
 
 func (d *Detector) isInHTMLAttributeContext(body, fuzzValue string) bool {
-	attrPattern := `<\w+[^>]+\w+\s*=\s*['"].*` + regexp.QuoteMeta(fuzzValue) + `.*['"][^>]*>`
-	attrRegex := regexp.MustCompile(attrPattern)
-
-	// Check for additional event handlers if sensitivity is high
-	if d.options.Sensitivity > 6 {
-		eventPattern := `<\w+[^>]+on\w+\s*=\s*['"].*` + regexp.QuoteMeta(fuzzValue) + `.*['"][^>]*>`
-		eventRegex := regexp.MustCompile(eventPattern)
-		return attrRegex.MatchString(body) || eventRegex.MatchString(body)
+	if htmlAttrSampleRegex(fuzzValue).MatchString(body) {
+		return true
 	}
-
-	return attrRegex.MatchString(body)
+	// Event handlers are checked explicitly at higher sensitivity
+	return d.options.Sensitivity > 6 && eventAttrRegex(fuzzValue).MatchString(body)
 }
 
 func (d *Detector) isInHTMLTagContext(body, fuzzValue string) bool {
@@ -268,9 +270,7 @@ func (d *Detector) isInTemplateLiteralContext(body, fuzzValue string) bool {
 }
 
 func (d *Detector) isInInputValueContext(body, fuzzValue string) bool {
-	pattern := `<input[^>]+value\s*=\s*['"].*` + regexp.QuoteMeta(fuzzValue) + `.*['"][^>]*>`
-	inputRegex := regexp.MustCompile(pattern)
-	return inputRegex.MatchString(body)
+	return inputSampleRegex(fuzzValue).MatchString(body)
 }
 
 // Helper methods
@@ -329,18 +329,84 @@ func (d *Detector) SetSensitivity(level int) {
 	d.options.Sensitivity = level
 }
 
-// CheckCustomPatterns checks for custom defined patterns
+// CheckCustomPatterns reports the first custom pattern (by name, so results
+// are stable) that matches body with FUZZ standing for fuzzValue, and the
+// matched text as a sample. A pattern disabled with -dc is skipped.
 func (d *Detector) CheckCustomPatterns(body, fuzzValue string) (bool, string, string) {
-	for name, pattern := range d.options.CustomPatterns {
-		regex, err := regexp.Compile(strings.ReplaceAll(pattern, "FUZZ", regexp.QuoteMeta(fuzzValue)))
-		if err != nil {
+	if len(d.options.CustomPatterns) == 0 {
+		return false, "", ""
+	}
+	names := make([]string, 0, len(d.options.CustomPatterns))
+	for name := range d.options.CustomPatterns {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if d.isCheckDisabled(name) {
 			continue
 		}
-		if matches := regex.FindStringSubmatch(body); len(matches) > 0 {
-			return true, name, d.truncateSample(matches[0])
+		regex := d.customPattern(name, fuzzValue)
+		if regex == nil {
+			continue
+		}
+		if m := regex.FindString(body); m != "" {
+			return true, name, d.truncateSample(m)
 		}
 	}
 	return false, "", ""
+}
+
+func (d *Detector) customPattern(name, fuzzValue string) *regexp.Regexp {
+	key := name + "\x00" + fuzzValue
+	if r, ok := d.customRegex.Load(key); ok {
+		return r.(*regexp.Regexp)
+	}
+	r, err := compileCustom(d.options.CustomPatterns[name], fuzzValue)
+	if err != nil {
+		return nil // LoadCustomPatterns rejects these up front
+	}
+	d.customRegex.Store(key, r)
+	return r
+}
+
+func compileCustom(pattern, fuzzValue string) (*regexp.Regexp, error) {
+	return regexp.Compile(strings.ReplaceAll(pattern, "FUZZ", regexp.QuoteMeta(fuzzValue)))
+}
+
+// ParseCustomPatterns reads -cp patterns: one "name: regex" per line, where
+// FUZZ in the regex stands for the injected value. Blank lines and lines
+// starting with # are skipped. Every pattern must contain FUZZ and compile.
+// Example:
+//
+//	html_comment: <!--[^>]*FUZZ
+//	css_value: <style[^>]*>[^<]*FUZZ
+func ParseCustomPatterns(r io.Reader) (map[string]string, error) {
+	patterns := make(map[string]string)
+	sc := bufio.NewScanner(r)
+	for n := 1; sc.Scan(); n++ {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		name, pattern, ok := strings.Cut(line, ":")
+		name, pattern = strings.TrimSpace(name), strings.TrimSpace(pattern)
+		switch {
+		case !ok || name == "" || pattern == "":
+			return nil, fmt.Errorf("line %d: want \"name: regex\"", n)
+		case strings.ContainsAny(name, " \t,"):
+			return nil, fmt.Errorf("line %d: name %q has spaces or commas", n, name)
+		case !strings.Contains(pattern, "FUZZ"):
+			return nil, fmt.Errorf("line %d: pattern %q has no FUZZ placeholder", n, name)
+		}
+		if _, err := compileCustom(pattern, "x9"); err != nil {
+			return nil, fmt.Errorf("line %d: pattern %q: %w", n, name, err)
+		}
+		if _, dup := patterns[name]; dup {
+			return nil, fmt.Errorf("line %d: pattern %q defined twice", n, name)
+		}
+		patterns[name] = pattern
+	}
+	return patterns, sc.Err()
 }
 
 // ClearCache clears the reflection analysis cache
@@ -381,16 +447,53 @@ func markerCore(fuzz string) string {
 	return strings.Trim(s, `"'`)
 }
 
+// The context patterns pin the marker inside one construct: the string literal
+// a variable is assigned, or one quoted attribute value of one tag. They used
+// a bare `.*` there, which on minified (single-line) pages ran across tags and
+// </script>, so a plain-text reflection anywhere after an unrelated `var a="`
+// or `href="` was reported as dangerous.
+
+// jsStringUpTo matches the opening quote of a JavaScript string literal and its
+// content up to the marker (backslash escapes allowed, never past the line).
+func jsStringUpTo(fuzz string) string {
+	return `(?:"(?:[^"\\\n]|\\.)*|'(?:[^'\\\n]|\\.)*)` + regexp.QuoteMeta(fuzz) + `[^"'\n]*["']?`
+}
+
+// attrValueUpTo matches the opening quote of an attribute value and its content
+// up to the marker without leaving the value or the tag, then the tag's rest.
+func attrValueUpTo(fuzz string) string {
+	return `(?:"[^">]*|'[^'>]*)` + regexp.QuoteMeta(fuzz) + `[^>]*>?`
+}
+
+// Context regexes that place a payload unencoded inside a JavaScript string
+// or an HTML attribute value. Go's RE2 syntax is also what Nuclei uses, so the
+// template generator embeds these to keep templates and detector in step.
+func JSStringContextRegex(fuzz string) string {
+	return `(?:var|let|const)\s+\w+\s*=\s*` + jsStringUpTo(fuzz)
+}
+
+func HTMLAttrContextRegex(fuzz string) string {
+	return `<\w+[^>]+\w+\s*=\s*` + attrValueUpTo(fuzz)
+}
+
 func jsSampleRegex(fuzz string) *regexp.Regexp {
-	return regexp.MustCompile(`(?:var|let|const)\s+\w+\s*=\s*['"].*` + regexp.QuoteMeta(fuzz) + `.*['"]`)
+	return regexp.MustCompile(JSStringContextRegex(fuzz))
+}
+
+func jsObjectRegex(fuzz string) *regexp.Regexp {
+	return regexp.MustCompile(`[{,]\s*["'][\w-]+["']\s*:\s*` + jsStringUpTo(fuzz))
 }
 
 func htmlAttrSampleRegex(fuzz string) *regexp.Regexp {
-	return regexp.MustCompile(`<\w+[^>]+\w+\s*=\s*['"].*` + regexp.QuoteMeta(fuzz) + `.*['"][^>]*>`)
+	return regexp.MustCompile(HTMLAttrContextRegex(fuzz))
+}
+
+func eventAttrRegex(fuzz string) *regexp.Regexp {
+	return regexp.MustCompile(`<\w+[^>]+on\w+\s*=\s*` + attrValueUpTo(fuzz))
 }
 
 func inputSampleRegex(fuzz string) *regexp.Regexp {
-	return regexp.MustCompile(`<input[^>]+value\s*=\s*['"].*` + regexp.QuoteMeta(fuzz) + `.*['"][^>]*>`)
+	return regexp.MustCompile(`<input[^>]+value\s*=\s*` + attrValueUpTo(fuzz))
 }
 
 func templateSampleRegex(fuzz string) *regexp.Regexp {
