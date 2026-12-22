@@ -175,6 +175,7 @@ func TestPageCacheStaysSmall(t *testing.T) {
 func TestUnsafeLinksAreFoundWhenEncoded(t *testing.T) {
 	start, _ := url.Parse("https://t.example/")
 	for link, want := range map[string]bool{
+		"http://t.example/list":                 false, // would send cookies unencrypted
 		"https://t.example/list?do=show":        true,
 		"https://t.example/list?q=100%25":       true,
 		"https://t.example/list?do=delete":      false,
