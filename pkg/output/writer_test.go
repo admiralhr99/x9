@@ -57,3 +57,35 @@ func TestConsoleWriterStdout(t *testing.T) {
 		t.Errorf("stats-only printed %q", none)
 	}
 }
+
+// Regression: header injection keeps the payload only in the request headers,
+// so the dedupe key treated every -v value for a header as the same result.
+func TestHeaderPayloadsNotDeduped(t *testing.T) {
+	out := captureStdout(t, func() {
+		w := NewConsoleWriter(false)
+		w.SetIgnoreDuplicates(true)
+		for _, p := range []string{"<b/m", `"m"`, `"m"`} {
+			w.Write(models.FuzzResult{URL: "https://t.com/", Type: "fuzzed", Parameter: "X-Host",
+				InjectPoint: "header", InjectHeader: "X-Host", Payload: p})
+		}
+	})
+	if n := len(strings.Split(strings.TrimSpace(out), "\n")); n != 2 {
+		t.Fatalf("wrote %d lines, want 2 (two payloads, one duplicate):\n%s", n, out)
+	}
+}
+
+// The duplicate filter forgets everything at its cap instead of growing.
+func TestSeenSetIsBounded(t *testing.T) {
+	s := newSeenSet(3)
+	for _, k := range []string{"a", "b", "c"} {
+		if !s.add(k) {
+			t.Errorf("%q reported as seen", k)
+		}
+	}
+	if s.add("a") {
+		t.Error("duplicate accepted below the cap")
+	}
+	if !s.add("d") || len(s.seen) != 1 {
+		t.Errorf("after the cap: %d entries, want 1", len(s.seen))
+	}
+}

@@ -1,9 +1,15 @@
 package templates
 
 import (
+	"encoding/json"
+	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 
+	"github.com/admiralhr99/x9/pkg/detector"
 	"github.com/projectdiscovery/gologger"
 )
 
@@ -25,15 +31,97 @@ func New() *Generator {
 	return &Generator{}
 }
 
-// GenerateInjectionTemplate generates a template for detecting parameter injections
-func (g *Generator) GenerateInjectionTemplate(filename string) error {
-	template := `id: x9-parameter-injection-detection
+// SplitValues separates -v values into reflection payloads and the host of
+// the first URL-shaped value (an open-redirect target), if any.
+func SplitValues(values []string) (payloads []string, redirectHost string) {
+	for _, v := range values {
+		if strings.Contains(v, "://") {
+			if u, err := url.Parse(v); err == nil {
+				if host := strings.ToLower(u.Hostname()); hostRegex.MatchString(host) {
+					if redirectHost == "" {
+						redirectHost = host
+					}
+					continue
+				}
+			}
+		}
+		payloads = append(payloads, v)
+	}
+	return payloads, redirectHost
+}
+
+// DefaultRedirectHost is used when no -v value is a URL. example.com is
+// reserved (RFC 2606), so the template never points at a real third party.
+const DefaultRedirectHost = "example.com"
+
+var (
+	hostRegex = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`)
+	wordRun   = regexp.MustCompile(`\w+`)
+)
+
+// markers returns the core word of each payload (its longest run of word
+// characters, lowercased as the HTML parser lowercases attribute names), so
+// <b/admiralinjected and "admiralinjected" both give admiralinjected.
+func markers(payloads []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, p := range payloads {
+		best := ""
+		for _, w := range wordRun.FindAllString(p, -1) {
+			if len(w) > len(best) {
+				best = w
+			}
+		}
+		best = strings.ToLower(best)
+		if len(best) >= 3 && !seen[best] {
+			seen[best] = true
+			out = append(out, best)
+		}
+	}
+	return out
+}
+
+// yamlQuote writes s as a single-quoted YAML scalar (only ' needs escaping).
+func yamlQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+// InjectionTemplate builds the reflection template for the given payloads
+// (the -v values). The HTTP matchers are the detector's own context regexes,
+// so Nuclei confirms the same hits x9 reports; the headless check looks for
+// what a payload that broke out of its context leaves in the rendered DOM:
+// an element or attribute named after the marker.
+func InjectionTemplate(payloads []string) (string, error) {
+	marks := markers(payloads)
+	if len(marks) == 0 {
+		return "", fmt.Errorf("no payload with a marker word (3+ letters/digits) in -v")
+	}
+	marksJSON, _ := json.Marshal(marks) // []string always marshals
+
+	var tagWords, jsRegex, attrRegex []string
+	for _, p := range payloads {
+		if strings.HasPrefix(p, "<") {
+			tagWords = append(tagWords, p)
+		}
+		jsRegex = append(jsRegex, detector.JSStringContextRegex(p))
+		attrRegex = append(attrRegex, detector.HTMLAttrContextRegex(p))
+	}
+	list := func(items []string, indent string) string {
+		var b strings.Builder
+		for _, it := range items {
+			b.WriteString(indent + "- " + yamlQuote(it) + "\n")
+		}
+		return b.String()
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, `id: x9-parameter-injection-detection
 
 info:
   name: X9 Parameter Injection Detection
   author: admiral
   severity: medium
-  description: Detects successful parameter injections reflected in dangerous contexts including client-side rendering
+  description: Detects x9 payloads (%s) reflected unencoded into an HTML tag, attribute or JavaScript string, in the response or the rendered DOM
   tags: xss,injection,x9,headless
 
 headless:
@@ -51,66 +139,29 @@ headless:
         args:
           duration: 2
 
-      # Search the fully rendered DOM for reflections. nuclei's "script"
-      # action takes a function expression and stores its return value
-      # (a string) under "name": "" when nothing is found, otherwise
-      # "x9-reflected|<pattern>|<context>".
+      # A payload that broke out of its context (<b/MARKER, or a quote that
+      # closed an attribute) leaves an element or attribute named after the
+      # marker. An encoded reflection leaves neither. The script returns ""
+      # or "x9-reflected|<marker>|<context>".
       - action: script
         name: dom_search
         args:
           code: |
             () => {
-              function getReflectionContext(pattern) {
-                // Try to determine the context of reflection
-                const htmlElements = document.querySelectorAll('*');
-                for (const el of htmlElements) {
-                  // Check attributes
-                  for (const attr of el.attributes) {
-                    if (attr.value.includes(pattern)) {
-                      return 'html_attribute (' + el.tagName.toLowerCase() + '.' + attr.name + ')';
+              const markers = %s;
+              for (const el of document.querySelectorAll('*')) {
+                const tag = el.tagName.toLowerCase();
+                for (const m of markers) {
+                  if (tag.includes(m)) {
+                    return 'x9-reflected|' + m + '|element (' + tag + ')';
+                  }
+                  for (const a of el.attributes) {
+                    if (a.name.includes(m)) {
+                      return 'x9-reflected|' + m + '|attribute name (' + tag + ')';
                     }
                   }
-
-                  // Check text content
-                  if (el.textContent.includes(pattern) && el.children.length === 0) {
-                    return 'text_node (' + el.tagName.toLowerCase() + ')';
-                  }
-                }
-
-                // Default to body if specific context not found
-                return 'body';
-              }
-
-              // Check for reflected values in rendered DOM
-              const bodyContent = document.documentElement.innerHTML;
-              const patterns = [
-                'admiralinjected',
-                '<b>admiralinjected</b>',
-                '<b/admiralinjected',
-                '"admiralinjected"',
-                "'admiralinjected'"
-              ];
-
-              for (const pattern of patterns) {
-                if (bodyContent.includes(pattern)) {
-                  return 'x9-reflected|' + pattern + '|' + getReflectionContext(pattern);
                 }
               }
-
-              // Check JavaScript context via properties defined in the window object
-              const jsVars = Object.keys(window).filter(key => {
-                try {
-                  const value = window[key];
-                  return typeof value === 'string' && value.includes('admiralinjected');
-                } catch (e) {
-                  return false;
-                }
-              });
-
-              if (jsVars.length > 0) {
-                return 'x9-reflected|admiralinjected|javascript (' + jsVars.join(',') + ')';
-              }
-
               return '';
             }
 
@@ -123,7 +174,7 @@ headless:
 
     extractors:
       - type: regex
-        name: reflection-pattern
+        name: reflection-marker
         part: dom_search
         group: 1
         regex:
@@ -136,84 +187,53 @@ headless:
         regex:
           - "x9-reflected\\|[^|]*\\|(.*)"
 
-# Also check HTTP response directly for cases where headless might miss something
+# The raw response, checked with the same context regexes as x9's detector.
 http:
   - method: GET
     path:
       - "{{BaseURL}}"
-    
+
     matchers-condition: or
     matchers:
-      # HTML tag injection
-      - type: word
-        words:
-          - "<b>admiralinjected</b>"
-          - "<b/admiralinjected"
-        part: body
-        condition: or
-      
-      # Javascript variable context
-      - type: regex
-        regex:
-          - "var\\s+\\w+\\s*=\\s*['\"].*admiralinjected.*['\"]"
-          - "\\w+\\s*=\\s*['\"].*admiralinjected.*['\"]"
-        part: body
-        condition: or
-      
-      # HTML attribute context
-      - type: regex
-        regex:
-          - "<\\w+[^>]+\\w+\\s*=\\s*['\"].*admiralinjected.*['\"][^>]*>"
-        part: body
-      
-      # Double quote reflection
-      - type: word
-        words:
-          - "\"admiralinjected\"\""
-          - "'admiralinjected''"
-        part: body
-        condition: or
-      
-      # Input value reflection
-      - type: regex
-        regex:
-          - "<input[^>]+value\\s*=\\s*['\"].*admiralinjected.*['\"][^>]*>"
-        part: body
-      
-      # JSON reflection
-      - type: regex
-        regex:
-          - "\"[^\"]*admiralinjected[^\"]*\""
-        part: body
+`, strings.Join(payloads, " "), marksJSON)
 
-    extractors:
-      - type: regex
-        name: reflected_parameter
-        group: 1
-        regex:
-          - "[?&]([^=&\\s]+=[^&\\s]*admiralinjected[^&\\s]*)"
-        part: request`
+	if len(tagWords) > 0 {
+		b.WriteString("      - type: word\n        name: html-tag\n        part: body\n        words:\n")
+		b.WriteString(list(tagWords, "          "))
+		b.WriteString("\n")
+	}
+	b.WriteString("      - type: regex\n        name: javascript-string\n        part: body\n        regex:\n")
+	b.WriteString(list(jsRegex, "          "))
+	b.WriteString("\n      - type: regex\n        name: html-attribute\n        part: body\n        regex:\n")
+	b.WriteString(list(attrRegex, "          "))
+	return b.String(), nil
+}
 
-	err := os.WriteFile(filename, []byte(template), 0644)
+// GenerateInjectionTemplate writes InjectionTemplate(payloads) to filename.
+func (g *Generator) GenerateInjectionTemplate(filename string, payloads []string) error {
+	tmpl, err := InjectionTemplate(payloads)
 	if err != nil {
 		return err
 	}
-
-	absPath, _ := filepath.Abs(filename)
-	gologger.Info().Msgf("Nuclei template generated: %s", absPath)
-
-	return nil
+	return writeTemplate(filename, tmpl, "Nuclei template")
 }
 
-// GenerateOpenRedirectTemplate generates a template for detecting open redirects
-func (g *Generator) GenerateOpenRedirectTemplate(filename string) error {
-	template := `id: x9-open-redirect-detection
+// OpenRedirectTemplate builds the open-redirect template for host: the
+// domain given to x9 as a -v value, which a vulnerable parameter sends the
+// browser to.
+func OpenRedirectTemplate(host string) (string, error) {
+	host = strings.ToLower(host)
+	if !hostRegex.MatchString(host) {
+		return "", fmt.Errorf("invalid redirect host %q", host)
+	}
+	re := regexp.QuoteMeta(host)
+	return fmt.Sprintf(`id: x9-open-redirect-detection
 
 info:
   name: X9 Open Redirect Detection
   author: admiral
   severity: medium
-  description: Detects parameters vulnerable to open redirect
+  description: Detects parameters that redirect to %[1]s (the URL given to x9 with -v)
   tags: redirect,open-redirect,x9
 
 headless:
@@ -225,16 +245,16 @@ headless:
 
       - action: waitload
 
-      # Check whether the browser ended up on our domain. Compare the
+      # Check whether the browser ended up on the target domain. Compare the
       # hostname, not the full URL: the URL still carries the injected
-      # https://admiral.com in its query string when no redirect happened.
+      # https://%[1]s in its query string when no redirect happened.
       - action: script
         name: redirect_check
         args:
           code: |
             () => {
               const host = window.location.hostname;
-              if (host === 'admiral.com' || host.endsWith('.admiral.com')) {
+              if (host === '%[1]s' || host.endsWith('.%[1]s')) {
                 return 'x9-redirected|' + window.location.href;
               }
               return '';
@@ -254,52 +274,54 @@ headless:
         regex:
           - "x9-redirected\\|(.*)"
 
-# Also check standard HTTP methods for redirects
+# Also check the raw response for a redirect, without following it
 http:
   - method: GET
     path:
       - "{{BaseURL}}"
-    
+    redirects: false
+
     matchers-condition: or
     matchers:
       # Location header redirect
       - type: regex
         part: header
         regex:
-          - "(?i)Location: *https?://admiral\\.com.*"
-      
+          - %[2]s
+
       # Meta refresh redirect
       - type: regex
         part: body
         regex:
-          - "(?i)<meta\\s+http-equiv=[\"']?refresh[\"']?\\s+content=[\"']?\\d+;\\s*url=https?://admiral\\.com.*"
-      
+          - %[3]s
+
       # JavaScript redirect
       - type: regex
         part: body
         regex:
-          - "(?i)window\\.location.*=.*[\"']https?://admiral\\.com.*[\"']"
-          - "(?i)location\\.href.*=.*[\"']https?://admiral\\.com.*[\"']"
-          - "(?i)location\\.replace\\([\"']https?://admiral\\.com.*[\"']\\)"
-        condition: or
+          - %[4]s
+`, host,
+		yamlQuote(`(?im)^location:\s*(?:https?:)?//(?:[\w-]+\.)*`+re+`(?:[:/?#]|\s*$)`),
+		yamlQuote(`(?i)<meta[^>]+http-equiv=["']?refresh["']?[^>]+url=["']?(?:https?:)?//(?:[\w-]+\.)*`+re+`(?:[:/?#"'\s>]|$)`),
+		yamlQuote(`(?i)(?:window\.|document\.)?location(?:\.href)?\s*=\s*["'](?:https?:)?//(?:[\w-]+\.)*`+re+`(?:[:/?#"'])`),
+	), nil
+}
 
-    extractors:
-      - type: regex
-        name: redirect_parameter
-        group: 1
-        regex:
-          - "[?&]([^=&\\s]+=https?%3A%2F%2Fadmiral\\.com[^&\\s]*)"
-          - "[?&]([^=&\\s]+=https?://admiral\\.com[^&\\s]*)"
-        part: request`
-
-	err := os.WriteFile(filename, []byte(template), 0644)
+// GenerateOpenRedirectTemplate writes OpenRedirectTemplate(host) to filename.
+func (g *Generator) GenerateOpenRedirectTemplate(filename, host string) error {
+	tmpl, err := OpenRedirectTemplate(host)
 	if err != nil {
 		return err
 	}
+	return writeTemplate(filename, tmpl, "Open Redirect template")
+}
 
+func writeTemplate(filename, content, what string) error {
+	if err := os.WriteFile(filename, []byte(content), 0644); err != nil {
+		return err
+	}
 	absPath, _ := filepath.Abs(filename)
-	gologger.Info().Msgf("Open Redirect template generated: %s", absPath)
-
+	gologger.Info().Msgf("%s generated: %s", what, absPath)
 	return nil
 }
 

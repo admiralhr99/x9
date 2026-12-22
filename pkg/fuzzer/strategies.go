@@ -90,6 +90,7 @@ func (s *CombineStrategy) GenerateFuzzedURLs(parsedURL *url.URL, params []models
 				URL:           fuzzedURL,
 				Parameter:     param,
 				ParameterType: paramType,
+				Payload:       fuzzValue,
 			})
 		}
 	}
@@ -103,6 +104,7 @@ func (s *CombineStrategy) GenerateFuzzedURLs(parsedURL *url.URL, params []models
 					URL:           fuzzedURL,
 					Parameter:     param.Name,
 					ParameterType: param.Type,
+					Payload:       fuzzValue,
 				})
 			}
 		}
@@ -139,6 +141,7 @@ func (s *ReplaceStrategy) GenerateFuzzedURLs(parsedURL *url.URL, params []models
 				URL:           fuzzedURL,
 				Parameter:     param.Name,
 				ParameterType: param.Type,
+				Payload:       fuzzValue,
 			})
 		}
 	}
@@ -188,6 +191,7 @@ func (s *AddStrategy) GenerateFuzzedURLs(parsedURL *url.URL, params []models.Par
 				URL:           newURL.String(),
 				Parameter:     paramName,
 				ParameterType: param.Type,
+				Payload:       fuzzValue,
 			})
 		}
 	}

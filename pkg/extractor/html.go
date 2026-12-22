@@ -3,18 +3,21 @@ package extractor
 import (
 	"net/url"
 	"regexp"
-	"strings"
 
 	"github.com/admiralhr99/x9/internal/models"
 )
 
 // Regexes are compiled once; HTML tag/attribute matching is case-insensitive.
+// Attribute names must follow whitespace (`\sname=`): a bare `name=` also
+// matched data-name=/ng-name=, and the greedy `[^>]+` picked the last one, so
+// <input name="q" data-name="x"> yielded "x" instead of "q".
 var (
-	hiddenInputRegex          = regexp.MustCompile(`(?i)<input[^>]+type=["']hidden["'][^>]+name=["']([^"']+)["']([^>]+value=["']([^"']*)["'])?[^>]*>`)
-	hiddenInputNameFirstRegex = regexp.MustCompile(`(?i)<input[^>]+name=["']([^"']+)["'][^>]+type=["']hidden["']([^>]+value=["']([^"']*)["'])?[^>]*>`)
-	formInputRegex            = regexp.MustCompile(`(?i)<input[^>]+name=["']([^"']+)["']([^>]+value=["']([^"']*)["'])?[^>]*>`)
-	formSelectRegex           = regexp.MustCompile(`(?i)<select[^>]+name=["']([^"']+)["'][^>]*>`)
-	formTextareaRegex         = regexp.MustCompile(`(?i)<textarea[^>]+name=["']([^"']+)["'][^>]*>`)
+	hiddenInputRegex          = regexp.MustCompile(`(?i)<input[^>]*\stype=["']hidden["'][^>]*\sname=["']([^"']+)["']([^>]*\svalue=["']([^"']*)["'])?[^>]*>`)
+	hiddenInputNameFirstRegex = regexp.MustCompile(`(?i)<input[^>]*\sname=["']([^"']+)["'][^>]*\stype=["']hidden["']([^>]*\svalue=["']([^"']*)["'])?[^>]*>`)
+	hiddenTypeRegex           = regexp.MustCompile(`(?i)\stype=["']hidden["']`)
+	formInputRegex            = regexp.MustCompile(`(?i)<input[^>]*\sname=["']([^"']+)["']([^>]*\svalue=["']([^"']*)["'])?[^>]*>`)
+	formSelectRegex           = regexp.MustCompile(`(?i)<select[^>]*\sname=["']([^"']+)["'][^>]*>`)
+	formTextareaRegex         = regexp.MustCompile(`(?i)<textarea[^>]*\sname=["']([^"']+)["'][^>]*>`)
 	jsParamRegex              = regexp.MustCompile(`['"]([\w\-\.]+)['"]:\s*['"]?([^'"\{\}\[\],\s]*)['"]?`)
 	jsURLRegex                = regexp.MustCompile(`['"]([^'"]*\?[^'"]*=)['"]`)
 	urlRegex                  = regexp.MustCompile(`(https?://[^\s"'<>]+)`)
@@ -93,16 +96,9 @@ func (e *HTMLExtractor) extractFromForms(html, sourceURL string) []models.Parame
 	// Process input elements
 	for _, match := range inputMatches {
 		if len(match) > 1 {
-			// Determine if this is a hidden input
-			isHidden := false
-			tag := strings.ToLower(match[0])
-			if strings.Contains(tag, `type="hidden"`) || strings.Contains(tag, `type='hidden'`) {
-				isHidden = true
-			}
-
-			// Fix: use a variable instead of ternary operator which doesn't exist in Go
+			// Hidden input? (data-type="hidden" doesn't count)
 			paramType := "normal"
-			if isHidden {
+			if hiddenTypeRegex.MatchString(match[0]) {
 				paramType = "hidden"
 			}
 

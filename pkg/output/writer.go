@@ -3,6 +3,7 @@ package output
 import (
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"sync"
 
@@ -39,7 +40,7 @@ type FileWriter struct {
 	format        Format
 	verbose       bool
 	mutex         sync.Mutex
-	uniqueResults map[string]bool
+	uniqueResults *seenSet
 	allowDupes    bool // -id=false
 	statsOnly     bool // -so: no per-result console lines
 	stats         struct {
@@ -79,7 +80,7 @@ func NewFileWriter(filename string, format Format, verbose bool) (*FileWriter, e
 		file:          file,
 		format:        format,
 		verbose:       verbose,
-		uniqueResults: make(map[string]bool),
+		uniqueResults: newSeenSet(maxSeenResults),
 	}, nil
 }
 
@@ -92,11 +93,9 @@ func (w *FileWriter) Write(result models.FuzzResult) {
 	// injections share a URL, so the key also covers the injection point,
 	// parameter, body and header.
 	if !w.allowDupes {
-		key := dedupeKey(result)
-		if w.uniqueResults[key] {
+		if !w.uniqueResults.add(dedupeKey(result)) {
 			return
 		}
-		w.uniqueResults[key] = true
 	}
 	w.stats.total++
 
@@ -237,7 +236,7 @@ type ConsoleWriter struct {
 	verbose       bool
 	format        Format
 	mutex         sync.Mutex
-	uniqueResults map[string]bool
+	uniqueResults *seenSet
 	allowDupes    bool // -id=false
 	statsOnly     bool // -so
 	stats         struct {
@@ -252,7 +251,7 @@ func NewConsoleWriter(verbose bool) *ConsoleWriter {
 	return &ConsoleWriter{
 		verbose:       verbose,
 		format:        FormatURL, // Default format
-		uniqueResults: make(map[string]bool),
+		uniqueResults: newSeenSet(maxSeenResults),
 	}
 }
 
@@ -284,11 +283,9 @@ func (w *ConsoleWriter) Write(result models.FuzzResult) {
 	defer w.mutex.Unlock()
 
 	if !w.allowDupes {
-		key := dedupeKey(result)
-		if w.uniqueResults[key] {
+		if !w.uniqueResults.add(dedupeKey(result)) {
 			return
 		}
-		w.uniqueResults[key] = true
 	}
 
 	w.stats.total++
@@ -326,13 +323,14 @@ func (w *ConsoleWriter) Close() {
 
 // dedupeKey distinguishes results. For query injection (the default) the URL
 // already encodes the parameter, so the URL alone is the key; for body, json
-// and header injection the URL is shared, so the point, parameter, body and
-// header are added.
+// and header injection the URL is shared, so the point, parameter, body,
+// header and payload are added. (Header injection keeps the payload only in
+// headers, so without it every -v value after the first was dropped.)
 func dedupeKey(r models.FuzzResult) string {
 	if r.InjectPoint == "" || r.InjectPoint == "query" {
 		return r.URL
 	}
-	return r.URL + "|" + r.InjectPoint + "|" + r.Parameter + "|" + r.Body + "|" + r.InjectHeader
+	return r.URL + "|" + r.InjectPoint + "|" + r.Parameter + "|" + r.Body + "|" + r.InjectHeader + "|" + r.Payload
 }
 
 // injectPointOrQuery returns the injection point, defaulting to "query".
@@ -341,4 +339,35 @@ func injectPointOrQuery(p string) string {
 		return "query"
 	}
 	return p
+}
+
+// maxSeenResults caps the duplicate filter. Each entry is an 8-byte hash, so a
+// full set is a few tens of MB however long the URLs are.
+const maxSeenResults = 2_000_000
+
+// seenSet remembers 64-bit hashes of result keys. When it reaches its cap it
+// starts over: a result repeated across that boundary is written again, which
+// beats growing without bound on very large runs.
+type seenSet struct {
+	max  int
+	seen map[uint64]struct{}
+}
+
+func newSeenSet(max int) *seenSet {
+	return &seenSet{max: max, seen: make(map[uint64]struct{})}
+}
+
+// add reports whether key is new, recording it. Callers hold the writer lock.
+func (s *seenSet) add(key string) bool {
+	h := fnv.New64a()
+	h.Write([]byte(key))
+	sum := h.Sum64()
+	if _, ok := s.seen[sum]; ok {
+		return false
+	}
+	if len(s.seen) >= s.max {
+		s.seen = make(map[uint64]struct{})
+	}
+	s.seen[sum] = struct{}{}
+	return true
 }

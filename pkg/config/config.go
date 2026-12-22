@@ -28,6 +28,8 @@ type Config struct {
 	Method               string
 	DiffDetect           bool
 	LearnRequests        int
+	ReuseParams          bool
+	ChunkSize            int
 
 	// HTTP options
 	Concurrency     int
@@ -51,6 +53,7 @@ type Config struct {
 	StatsOnly              bool
 
 	// Advanced options
+	DedupeEndpoints   bool
 	DisabledChecks    goflags.StringSlice
 	CustomPatterns    string
 	MaxSampleLength   int
@@ -82,7 +85,9 @@ func Parse() (*Config, error) {
 		flagSet.BoolVarP(&config.ExtractParams, "extract", "e", false, "Extract parameters from URLs and HTML forms"),
 		flagSet.IntVarP(&config.MaxDepth, "depth", "d", 1, "Maximum crawl depth for parameter discovery (not implemented yet)"),
 		flagSet.BoolVarP(&config.SmartInjection, "smart", "sm", false, "Use smart injection techniques based on parameter type"),
-		flagSet.StringVarP(&config.ParamTypes, "param-types", "pt", "all", "Parameter types to test: hidden, reusable, normal, external (from -p), all"),
+		flagSet.StringVarP(&config.ParamTypes, "param-types", "pt", "all", "Parameter types to test: normal, reusable, hidden, external (all -p names), all"),
+		flagSet.BoolVarP(&config.ReuseParams, "reuse-params", "rp", false, "Also test each URL with the parameter names seen on other URLs of the same site"),
+		flagSet.IntVarP(&config.ChunkSize, "chunk", "ck", 1, "Added parameters per request; a hit is re-tested one parameter at a time with -vf"),
 		flagSet.IntVarP(&config.DetectionSensitivity, "sensitivity", "sens", 5, "Detection sensitivity (1-10)"),
 		flagSet.StringVarP(&config.InjectPoint, "inject-point", "ip", "query", "Where to inject: query, body, json, header"),
 		flagSet.StringVarP(&config.Method, "method", "X", "", "HTTP method override (default GET for query/header, POST for body/json)"),
@@ -122,10 +127,12 @@ func Parse() (*Config, error) {
 	// Create a default empty StringSlice for disabled checks
 	var defaultDisabledChecks goflags.StringSlice
 
-	// Advanced options - add empty Options{} as the last parameter
+	// Advanced options. -dc must split on commas: with an empty goflags.Options{}
+	// "-dc template_literal,input_value" became one entry and disabled nothing.
 	flagSet.CreateGroup("advanced", "Advanced Options",
-		flagSet.StringSliceVarP(&config.DisabledChecks, "disable-checks", "dc", defaultDisabledChecks, "Disable specific checks (e.g., template_literal,input_value)", goflags.Options{}),
-		flagSet.StringVarP(&config.CustomPatterns, "custom-patterns", "cp", "", "File containing custom detection patterns (not implemented yet)"),
+		flagSet.StringSliceVarP(&config.DisabledChecks, "disable-checks", "dc", defaultDisabledChecks, "Disable specific checks (e.g., template_literal,input_value)", goflags.CommaSeparatedStringSliceOptions),
+		flagSet.StringVarP(&config.CustomPatterns, "custom-patterns", "cp", "", "File of extra reflection contexts, one 'name: regex' per line, FUZZ marks the payload"),
+		flagSet.BoolVarP(&config.DedupeEndpoints, "dedupe-endpoints", "de", false, "Test only the first URL per host, path and parameter names"),
 		flagSet.IntVarP(&config.MaxSampleLength, "max-sample", "ms", 100, "Maximum length of reflection samples in output"),
 		flagSet.BoolVarP(&config.IgnoreDuplicates, "ignore-duplicates", "id", true, "Ignore duplicate URLs in results"),
 	)

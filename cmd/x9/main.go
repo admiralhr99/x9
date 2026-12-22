@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/projectdiscovery/gologger"
@@ -13,7 +15,9 @@ import (
 	"github.com/admiralhr99/x9/internal/models"
 	"github.com/admiralhr99/x9/pkg/client"
 	"github.com/admiralhr99/x9/pkg/config"
+	"github.com/admiralhr99/x9/pkg/detector"
 	"github.com/admiralhr99/x9/pkg/fuzzer"
+	"github.com/admiralhr99/x9/pkg/input"
 	"github.com/admiralhr99/x9/pkg/output"
 	"github.com/admiralhr99/x9/pkg/templates"
 )
@@ -75,11 +79,27 @@ func main() {
 	if cfg.MaxDepth != 1 {
 		gologger.Warning().Msg("-depth is not implemented yet; ignoring")
 	}
-	if cfg.CustomPatterns != "" {
-		gologger.Warning().Msg("-custom-patterns is not implemented yet; ignoring")
-	}
 	if cfg.FilterStatusCodes != "" {
 		gologger.Warning().Msg("-filter-status is not implemented yet; ignoring")
+	}
+	if cfg.ChunkSize < 1 {
+		cfg.ChunkSize = 1
+	}
+
+	var customPatterns map[string]string
+	if cfg.CustomPatterns != "" {
+		f, err := os.Open(cfg.CustomPatterns)
+		if err != nil {
+			gologger.Fatal().Msgf("Error opening custom patterns file: %s", err)
+			return
+		}
+		customPatterns, err = detector.ParseCustomPatterns(f)
+		f.Close()
+		if err != nil {
+			gologger.Fatal().Msgf("Error in custom patterns file %s: %s", cfg.CustomPatterns, err)
+			return
+		}
+		gologger.Info().Msgf("Loaded %d custom patterns", len(customPatterns))
 	}
 
 	// Drop empty fuzz values (e.g. from a trailing comma): "" is contained in
@@ -104,12 +124,22 @@ func main() {
 	// Generate Nuclei template if requested
 	if cfg.GenerateNucleiTemplate {
 		gologger.Info().Msg("Generating Nuclei templates...")
+		// Templates follow -v: reflection payloads go into the injection
+		// template, a URL value's host into the open-redirect one.
 		templateGen := templates.New()
-		if err := templateGen.GenerateInjectionTemplate("x9-injection-detection.yaml"); err != nil {
-			gologger.Fatal().Msgf("Error generating injection template: %s", err)
-			return
+		payloads, redirectHost := templates.SplitValues(fuzzValues)
+		if len(payloads) > 0 {
+			if err := templateGen.GenerateInjectionTemplate("x9-injection-detection.yaml", payloads); err != nil {
+				gologger.Fatal().Msgf("Error generating injection template: %s", err)
+				return
+			}
+		} else {
+			gologger.Info().Msg("No reflection payload in -v; skipping the injection template")
 		}
-		if err := templateGen.GenerateOpenRedirectTemplate("x9-open-redirect-detection.yaml"); err != nil {
+		if redirectHost == "" {
+			redirectHost = templates.DefaultRedirectHost
+		}
+		if err := templateGen.GenerateOpenRedirectTemplate("x9-open-redirect-detection.yaml", redirectHost); err != nil {
 			gologger.Fatal().Msgf("Error generating open redirect template: %s", err)
 			return
 		}
@@ -198,6 +228,9 @@ func main() {
 		DisabledChecks:       cfg.DisabledChecks,
 		MaxSampleLength:      cfg.MaxSampleLength,
 		NoProgress:           cfg.NoProgress,
+		ReuseParams:          cfg.ReuseParams,
+		ChunkSize:            cfg.ChunkSize,
+		CustomPatterns:       customPatterns,
 	}
 	fuzz := fuzzer.New(httpClient, writer, fuzzOptions, stats)
 
@@ -211,22 +244,59 @@ func main() {
 		printConfig(cfg)
 	}
 
-	// Process URLs
-	var urls []string
-	if cfg.UrlList != "" {
-		gologger.Debug().Msgf("Loading URLs from %s", cfg.UrlList)
-		urls = loadUrls(cfg.UrlList)
-		gologger.Debug().Msgf("Loaded %d URLs", len(urls))
+	// The list is read twice, streaming: first to learn every site's
+	// parameter names (hidden/reusable classification, -rp), then to fuzz.
+	// Stdin and pipes are spooled to a temporary file so they can be too.
+	listPath, cleanup, err := input.Rereadable(cfg.UrlList)
+	if err != nil {
+		gologger.Fatal().Msgf("Error opening URL list: %s", err)
+		return
 	}
-
-	stats.TotalURLs = len(urls)
+	defer cleanup()
+	// Ctrl+C skips deferred calls; don't leave the spooled list behind.
+	interrupted := make(chan os.Signal, 1)
+	signal.Notify(interrupted, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-interrupted
+		cleanup()
+		os.Exit(130)
+	}()
+	total := 0
+	firstPass := input.NewEndpointSet()
+	err = input.ForEach(listPath, func(u string) {
+		if cfg.DedupeEndpoints && !firstPass.Add(u) {
+			return
+		}
+		fuzz.ObserveURL(u)
+		total++
+	})
+	if err != nil {
+		gologger.Fatal().Msgf("Error reading URL list: %s", err)
+		return
+	}
+	gologger.Debug().Msgf("Loaded %d URLs", total)
+	stats.TotalURLs = total
 
 	// Start timer
 	startTime := time.Now()
 
 	// Run fuzzing
 	gologger.Debug().Msg("Starting fuzzing process...")
-	fuzz.FuzzURLs(urls, parameters, cfg.IncludeOriginalUrls)
+	urlChan := make(chan string, cfg.Concurrency*2)
+	go func() {
+		defer close(urlChan)
+		secondPass := input.NewEndpointSet()
+		err := input.ForEach(listPath, func(u string) {
+			if cfg.DedupeEndpoints && !secondPass.Add(u) {
+				return
+			}
+			urlChan <- u
+		})
+		if err != nil {
+			gologger.Error().Msgf("Error re-reading URL list: %s", err)
+		}
+	}()
+	fuzz.FuzzStream(urlChan, total, parameters, cfg.IncludeOriginalUrls)
 
 	// Calculate total duration
 	duration := time.Since(startTime)
@@ -259,55 +329,9 @@ func main() {
 	}
 }
 
-// maxLineSize caps a single input line (long wayback/gau URLs exceed the
-// scanner's 64KB default and would abort the run).
+// maxLineSize caps a single input line (very long parameter names would
+// otherwise exceed the scanner's 64KB default and abort the run).
 const maxLineSize = 4 * 1024 * 1024
-
-// Load URLs from file
-func loadUrls(filename string) []string {
-	var scanner *bufio.Scanner
-
-	// Check if we should read from stdin
-	if filename == "-" {
-		gologger.Debug().Msg("Reading URLs from stdin")
-		scanner = bufio.NewScanner(os.Stdin)
-	} else {
-		file, err := os.Open(filename)
-		if err != nil {
-			gologger.Fatal().Msgf("Error opening URL file: %s", err)
-			return nil
-		}
-		defer file.Close()
-		scanner = bufio.NewScanner(file)
-	}
-	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
-
-	var urls []string
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		// Skip empty lines and comments
-		if line != "" && !strings.HasPrefix(line, "#") {
-			// Handle URLs that might be wrapped in brackets or quotes
-			line = strings.TrimPrefix(line, "<")
-			line = strings.TrimSuffix(line, ">")
-			line = strings.Trim(line, "\"'")
-
-			// Add https:// prefix if no protocol is specified
-			if !strings.HasPrefix(line, "http://") && !strings.HasPrefix(line, "https://") {
-				line = "https://" + line
-			}
-
-			urls = append(urls, line)
-		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		gologger.Fatal().Msgf("Error reading URL file: %s", err)
-		return nil
-	}
-
-	return urls
-}
 
 // Load parameters from file
 func loadParameters(filename string) []string {

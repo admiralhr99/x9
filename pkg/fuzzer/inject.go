@@ -39,6 +39,7 @@ func generateInjectionRequests(parsedURL *url.URL, params []models.ParameterInfo
 				URL:           baseURL,
 				Parameter:     p.Name,
 				ParameterType: p.Type,
+				Payload:       fuzz,
 				InjectPoint:   point,
 			}
 			switch point {

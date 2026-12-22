@@ -47,3 +47,29 @@ func TestUppercaseFormInputIsHidden(t *testing.T) {
 		t.Fatalf("types = %v", types)
 	}
 }
+
+// Regression: `[^>]+name=` also matched data-name=/ng-name=, and being greedy it
+// picked the last one, so the real parameter was replaced by an attribute value.
+func TestDataNameAttributeIgnored(t *testing.T) {
+	html := `<input name="q" data-name="search"><input type="hidden" name="csrf" data-type="x" data-name="tok">` +
+		`<select name="sort" data-name="s"></select><textarea name="msg" ng-name="m"></textarea>`
+	got := map[string]bool{}
+	for _, p := range NewHTMLExtractor().ExtractParameters(html, "https://t.com/") {
+		got[p.Name] = true
+	}
+	for _, want := range []string{"q", "csrf", "sort", "msg"} {
+		if !got[want] {
+			t.Errorf("missing %q in %v", want, got)
+		}
+	}
+	for _, bad := range []string{"search", "tok", "s", "m"} {
+		if got[bad] {
+			t.Errorf("data-*/ng-* attribute value %q extracted as a parameter", bad)
+		}
+	}
+	if h := names(t, html); len(h) != 1 {
+		t.Errorf("hidden params = %v, want only csrf", h)
+	} else if _, ok := h["csrf"]; !ok {
+		t.Errorf("hidden params = %v, want only csrf", h)
+	}
+}
