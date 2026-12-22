@@ -23,7 +23,7 @@ const (
 
 // unsafeLinkRegex matches links the crawler must not follow: a GET may log the
 // session out or change data, and -C can make it an authenticated one.
-var unsafeLinkRegex = regexp.MustCompile(`(?i)(log|sign)[-_]?(out|off)|delete|remove|destroy|unsubscribe|deactivate|cancel`)
+var unsafeLinkRegex = regexp.MustCompile(`(?i)(log|sign)[-_ ]?(out|off)|delete|remove|destroy|unsubscribe|deactivate|cancel`)
 
 // page is what -e learned from one page.
 type page struct {
@@ -208,6 +208,11 @@ func (c *collector) done() page {
 // input URL, not a static file, and nothing that looks like it changes state.
 func crawlable(start *url.URL, link string) bool {
 	u, err := url.Parse(link)
+	if err != nil {
+		return false
+	}
+	// The server sees the decoded query: do=%64elete is do=delete.
+	query, err := url.QueryUnescape(u.RawQuery)
 	return err == nil && strings.EqualFold(u.Host, start.Host) &&
-		!utils.IsCommonFileExtension(link) && !unsafeLinkRegex.MatchString(u.Path+"?"+u.RawQuery)
+		!utils.IsCommonFileExtension(link) && !unsafeLinkRegex.MatchString(u.Path+"?"+query)
 }

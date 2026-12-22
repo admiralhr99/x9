@@ -36,6 +36,7 @@ type Options struct {
 	Headers       map[string]string // sent to the rendered page's host only
 	Cookies       string            // "a=1; b=2", set for the rendered page's host only
 	SkipSSLVerify bool
+	NoSandbox     bool          // run pages without the browser's sandbox
 	Timeout       time.Duration // longest wait for one page to settle
 	Quiet         time.Duration // time without changes that counts as settled
 	MaxTabs       int           // pages rendered at the same time
@@ -56,7 +57,12 @@ type Browser struct {
 	closed   bool
 }
 
-var errClosed = errors.New("browser is closed")
+var (
+	errClosed = errors.New("browser is closed")
+	// errTooLarge is the page's own fault: another try would end the same way,
+	// and break the connection for the other pages again.
+	errTooLarge = errors.New("the page is too large")
+)
 
 // New starts a browser. It never downloads one.
 func New(o Options) (*Browser, error) {
@@ -68,6 +74,9 @@ func New(o Options) (*Browser, error) {
 	}
 	if o.MaxTabs <= 0 {
 		o.MaxTabs = defaultTabs
+	}
+	if err := checkSandbox(runtime.GOOS, os.Geteuid(), o.NoSandbox); err != nil {
+		return nil, err
 	}
 	b := &Browser{opts: o, tabs: make(chan struct{}, o.MaxTabs)}
 
@@ -120,6 +129,16 @@ func New(o Options) (*Browser, error) {
 	return b, nil
 }
 
+// checkSandbox reports whether the browser can run with the wanted sandbox.
+// Chrome refuses to start as root with it. Pages are untrusted, so giving up
+// the sandbox is the user's decision.
+func checkSandbox(goos string, uid int, off bool) error {
+	if goos == "linux" && uid == 0 && !off {
+		return errors.New("the sandbox of Chrome does not work as root; run x9 as another user, or add -no-sandbox if you accept that a malicious page could then attack this machine more easily")
+	}
+	return nil
+}
+
 // launch starts the browser process. The caller holds b.mu.
 func (b *Browser) launch() error {
 	profile, err := os.MkdirTemp("", "x9-browser-")
@@ -151,9 +170,7 @@ func (b *Browser) launch() error {
 	if b.opts.SkipSSLVerify {
 		l.Set("ignore-certificate-errors")
 	}
-	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
-		l.NoSandbox(true) // Chrome does not start as root otherwise
-	}
+	l.NoSandbox(b.opts.NoSandbox) // rod turns the sandbox off in containers
 
 	stop := func() {
 		if l.PID() != 0 {
@@ -165,6 +182,9 @@ func (b *Browser) launch() error {
 	control, err := l.Launch()
 	if err != nil {
 		stop()
+		if runtime.GOOS == "linux" && !b.opts.NoSandbox {
+			err = fmt.Errorf("%w (containers often do not support Chrome's sandbox; -no-sandbox runs without it)", err)
+		}
 		return fmt.Errorf("could not start %s: %w", b.path, err)
 	}
 	engine := rod.New().Compliant(false).NoDefaultDevice().ControlURL(control)
@@ -239,7 +259,7 @@ func (b *Browser) Render(pageURL string) (*Page, error) {
 		return nil, err
 	}
 	p, err := b.render(engine, u)
-	if err != nil && b.revive(engine) {
+	if err != nil && b.revive(engine) && !errors.Is(err, errTooLarge) {
 		if engine, err = b.current(); err == nil {
 			p, err = b.render(engine, u)
 		}

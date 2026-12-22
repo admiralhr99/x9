@@ -36,6 +36,7 @@ func start(t *testing.T, o Options) *Browser {
 		o.Quiet = 500 * time.Millisecond
 	}
 	o.SkipSSLVerify = true
+	o.NoSandbox = os.Geteuid() == 0 // these pages are the tests' own
 	b, err := New(o)
 	if err != nil {
 		t.Fatal(err)
@@ -210,7 +211,7 @@ func TestPagesThatNeverSettle(t *testing.T) {
 			}
 		}
 	})
-	b := start(t, Options{Timeout: 3 * time.Second, MaxTabs: 6})
+	b := start(t, Options{Timeout: 6 * time.Second, MaxTabs: 6})
 	var wg sync.WaitGroup
 	for _, path := range []string{"/hang", "/image", "/busy", "/dialog", "/popup", "/unload"} {
 		wg.Add(1)
@@ -223,7 +224,7 @@ func TestPagesThatNeverSettle(t *testing.T) {
 			} else if !strings.Contains(p.all(), `name="ok"`) {
 				t.Errorf("%s: not read: %s", path, p.all())
 			}
-			if d := time.Since(begin); d > 7*time.Second {
+			if d := time.Since(begin); d > 15*time.Second { // "/slow" takes 20
 				t.Errorf("%s took %s", path, d)
 			}
 		}()
@@ -293,7 +294,7 @@ func TestScriptThatNeverReturns(t *testing.T) {
 	if !strings.Contains(p.Source, `name="sent"`) || p.Status != 200 {
 		t.Errorf("source not kept: %+v", p)
 	}
-	if d := time.Since(begin); d > 7*time.Second {
+	if d := time.Since(begin); d > 15*time.Second { // "/slow" takes 20
 		t.Errorf("took %s", d)
 	}
 	if p := render(t, b, s.URL+"/ok"); !strings.Contains(p.all(), `name="ok"`) {

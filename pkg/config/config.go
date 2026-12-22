@@ -27,6 +27,7 @@ type Config struct {
 	MaxDepth             int
 	Headless             bool
 	BrowserPath          string
+	NoSandbox            bool
 	SmartInjection       bool
 	ParamTypes           string
 	DetectionSensitivity int
@@ -97,6 +98,7 @@ func Parse() (*Config, error) {
 		flagSet.IntVarP(&config.MaxDepth, "depth", "d", 1, "Crawl depth for -e: 1 reads only the page itself, 2 also the pages it links to on the same host, and so on"),
 		flagSet.BoolVarP(&config.Headless, "headless", "hl", false, "Read pages for -e and -d in a headless Chrome/Chromium, after their JavaScript ran"),
 		flagSet.StringVarP(&config.BrowserPath, "browser-path", "bp", "", "Browser to run for -headless (default: an installed Chrome, Chromium or Edge)"),
+		flagSet.BoolVarP(&config.NoSandbox, "no-sandbox", "ns", false, "Run the -headless browser without its sandbox, for root and containers (less safe: the sandbox protects this machine from malicious pages)"),
 		flagSet.BoolVarP(&config.SmartInjection, "smart", "sm", false, "Keep the default value of fields found with -e (payload added per -vs), and report hidden and reusable ones that are not reflected"),
 		flagSet.StringVarP(&config.ParamTypes, "param-types", "pt", "all", "Parameter types to test: normal, reusable, hidden, external (all -p names), all"),
 		flagSet.BoolVarP(&config.ReuseParams, "reuse-params", "rp", false, "Also test each URL with the parameter names seen on other URLs of the same site"),
@@ -252,6 +254,9 @@ func (c *Config) Validate() error {
 	}
 	if c.BrowserPath != "" && !c.Headless {
 		errs = append(errs, errors.New("-browser-path needs -headless"))
+	}
+	if c.NoSandbox && !c.Headless {
+		errs = append(errs, errors.New("-no-sandbox needs -headless"))
 	}
 	return errors.Join(errs...)
 }

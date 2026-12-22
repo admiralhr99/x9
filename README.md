@@ -103,6 +103,7 @@ x9 -nt -v '<b/mymarker,"mymarker"'
 - `-d, --depth`: Crawl depth for `-e`: 1 reads only the page itself, 2 also the pages it links to on the same host, and so on (default: 1; above 1 implies `-e`)
 - `-hl, --headless`: Read the pages for `-e` and `-d` in a headless Chrome, Chromium or Edge, after their JavaScript ran (implies `-e`). See [JavaScript Rendering](#javascript-rendering)
 - `-bp, --browser-path`: Browser to run for `-headless` (default: an installed one)
+- `-ns, --no-sandbox`: Run that browser without its sandbox, which root and many containers need. The sandbox protects your machine from malicious pages, so prefer a normal user
 - `-sm, --smart`: For fields found with `-e`, keep the default value and add the payload to it as `-vs` says (`lang=en<payload>` instead of `lang=<payload>`), and also report hidden and reusable ones that are not reflected
 - `-pt, --param-types`: Parameter types to test: normal, reusable, hidden, external (every `-p` name), all (default: all)
 - `-rp, --reuse-params`: Also test each URL with the parameter names seen on other URLs of the same site
@@ -126,7 +127,7 @@ x9 -nt -v '<b/mymarker,"mymarker"'
 - `-f, --follow-redirects`: Follow redirects (default: true)
 - `-k, --insecure`: Skip SSL certificate verification (default: true)
 - `-x, --proxy`: Proxy URL (e.g., http://127.0.0.1:8080)
-- `-H, --headers`: Custom headers as key:value separated by comma; a piece without a colon continues the previous value (`-H 'X-Forwarded-For: 1.1.1.1, 2.2.2.2'`)
+- `-H, --headers`: Custom headers as key:value separated by comma; a piece without a colon continues the previous value (`-H 'X-Forwarded-For: 1.1.1.1, 2.2.2.2'`). They follow redirects only to the same host and its subdomains, and never from https to http
 - `-C, --cookies`: Cookies as key=value separated by semicolon
 - `-ua, --user-agent`: Custom User-Agent string
 - `-rl, --rate-limit`: Maximum requests per second (default: 0, unlimited)
@@ -176,7 +177,7 @@ Many sites send an almost empty page and build everything with JavaScript. With 
 
 It needs Chrome, Chromium or Edge; x9 never downloads a browser. Only reading pages uses it: fuzzing requests are sent the normal way and are as fast as without it.
 
-- `-H`, `-C`, `-ua`, `-x`, `-k` and `-rl` apply to the browser too. Headers and cookies only go to the page's own host, not to the CDNs and trackers it loads. A custom `Host` header and a SOCKS proxy with a login are not possible.
+- `-H`, `-C`, `-ua`, `-x`, `-k` and `-rl` apply to the browser too. Headers only go to the page's own scheme, host and port, and cookies to its host, not to the CDNs and trackers it loads. Cookies of an https page are never sent over http. A custom `Host` header and a SOCKS proxy with a login are not possible.
 - Each page starts with empty storage and only the `-C` cookies. It cannot leave its host, open windows or download files. Images, fonts and media are not requested, `confirm()` and `prompt()` are cancelled, and x9 clicks nothing and submits no forms.
 - The page's own scripts run as they would for a visitor, so they can send any request the site makes on load, including POST requests.
 - A page gets 15 seconds, or `-t` if that is longer. After that it is read as it is. If the browser cannot load a page, x9 reads it without JavaScript and says so.
