@@ -3,8 +3,11 @@ package utils
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"net"
 	"net/url"
 	"strings"
+
+	"golang.org/x/net/publicsuffix"
 )
 
 // GenerateRandomString generates a random string of the given length
@@ -163,4 +166,18 @@ func IsInjectionPayload(s string) bool {
 	}
 
 	return ContainsAny(s, injectionMarkers)
+}
+
+// SameSite reports whether two hosts belong to the same registered domain.
+func SameSite(a, b string) bool {
+	a, b = strings.ToLower(a), strings.ToLower(b)
+	if a == b {
+		return true
+	}
+	if net.ParseIP(a) != nil || net.ParseIP(b) != nil {
+		return false
+	}
+	siteA, errA := publicsuffix.EffectiveTLDPlusOne(a)
+	siteB, errB := publicsuffix.EffectiveTLDPlusOne(b)
+	return errA == nil && errB == nil && siteA == siteB
 }

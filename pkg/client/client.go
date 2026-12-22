@@ -32,6 +32,7 @@ type Options struct {
 type Client struct {
 	client    *http.Client
 	headers   map[string]string
+	custom    []string // names of the headers given with -H
 	cookies   string
 	limiter   *limiter
 	retries   int
@@ -108,12 +109,23 @@ func New(options Options) (*Client, error) {
 		headers["User-Agent"] = options.UserAgent
 	}
 
+	var custom []string
 	if options.Headers != "" {
-		headerPairs := strings.Split(options.Headers, ",")
-		for _, header := range headerPairs {
-			parts := strings.SplitN(header, ":", 2)
-			if len(parts) == 2 {
-				headers[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
+		// Headers are comma-separated, but values may hold commas too: a
+		// piece without a colon continues the previous header's value.
+		last := ""
+		for _, piece := range strings.Split(options.Headers, ",") {
+			name, value, ok := strings.Cut(piece, ":")
+			switch {
+			case strings.TrimSpace(piece) == "":
+			case ok:
+				last = strings.TrimSpace(name)
+				headers[last] = strings.TrimSpace(value)
+				custom = append(custom, last)
+			case last != "":
+				headers[last] += "," + strings.TrimRight(piece, " ")
+			default:
+				return nil, fmt.Errorf("invalid header %q, want \"Name: value\"", piece)
 			}
 		}
 	}
@@ -121,6 +133,7 @@ func New(options Options) (*Client, error) {
 	c := &Client{
 		client:    httpClient,
 		headers:   headers,
+		custom:    custom,
 		cookies:   options.Cookies,
 		retries:   options.Retries,
 		retryWait: options.RetryWait,
@@ -230,3 +243,23 @@ func (c *Client) Head(urlStr string) (*http.Response, error) {
 
 	return resp, nil
 }
+
+// Identity returns the user's own headers (-H) without the User-Agent, and the
+// User-Agent, for requests made by other means (-headless).
+func (c *Client) Identity() (headers map[string]string, userAgent string) {
+	headers = make(map[string]string)
+	for _, name := range c.custom {
+		if strings.EqualFold(name, "User-Agent") {
+			userAgent = c.headers[name]
+		} else {
+			headers[name] = c.headers[name]
+		}
+	}
+	if userAgent == "" {
+		userAgent = c.headers["User-Agent"]
+	}
+	return headers, userAgent
+}
+
+// Wait blocks until the rate limit (-rl) allows another request.
+func (c *Client) Wait() { c.limiter.wait() }

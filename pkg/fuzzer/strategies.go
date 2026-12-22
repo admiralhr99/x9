@@ -99,7 +99,7 @@ func (s *CombineStrategy) GenerateFuzzedURLs(parsedURL *url.URL, params []models
 	for _, param := range params {
 		if _, exists := existingParams[param.Name]; !exists {
 			for _, fuzzValue := range fuzzValues {
-				fuzzedURL := generateURL(parsedURL, param.Name, fuzzValue)
+				fuzzedURL := generateURL(parsedURL, param.Name, applyValueStrategy(param.Value, fuzzValue, s.ValueStrategy))
 				results = append(results, models.FuzzResult{
 					URL:           fuzzedURL,
 					Parameter:     param.Name,
@@ -132,7 +132,7 @@ func (s *ReplaceStrategy) GenerateFuzzedURLs(parsedURL *url.URL, params []models
 	// Fuzz all parameters, whether they exist or not
 	for _, param := range params {
 		for _, fuzzValue := range fuzzValues {
-			value := fuzzValue
+			value := applyValueStrategy(param.Value, fuzzValue, s.ValueStrategy)
 			if v, ok := original[param.Name]; ok && len(v) > 0 {
 				value = applyValueStrategy(v[0], fuzzValue, s.ValueStrategy)
 			}
@@ -181,7 +181,7 @@ func (s *AddStrategy) GenerateFuzzedURLs(parsedURL *url.URL, params []models.Par
 				fuzzedValue := applyValueStrategy(existingValue[0], fuzzValue, s.ValueStrategy)
 				newQuery.Set(paramName, fuzzedValue)
 			} else {
-				newQuery.Set(paramName, fuzzValue)
+				newQuery.Set(paramName, applyValueStrategy(param.Value, fuzzValue, s.ValueStrategy))
 			}
 
 			// Apply the query to the URL

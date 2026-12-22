@@ -13,6 +13,7 @@ import (
 	"github.com/projectdiscovery/gologger/levels"
 
 	"github.com/admiralhr99/x9/internal/models"
+	"github.com/admiralhr99/x9/pkg/browser"
 	"github.com/admiralhr99/x9/pkg/client"
 	"github.com/admiralhr99/x9/pkg/config"
 	"github.com/admiralhr99/x9/pkg/detector"
@@ -60,11 +61,13 @@ func main() {
 		gologger.Verbose().Msgf("Verbose logging enabled")
 	}
 
-	// Validate injection point
-	switch cfg.InjectPoint {
-	case "", "query", "body", "json", "header":
-	default:
-		gologger.Fatal().Msgf("Invalid -inject-point %q (use query, body, json or header)", cfg.InjectPoint)
+	if err := cfg.Validate(); err != nil {
+		gologger.Fatal().Msgf("Could not use the given options: %s", err)
+		return
+	}
+	statusFilter, err := fuzzer.ParseStatusFilter(cfg.FilterStatusCodes)
+	if err != nil {
+		gologger.Fatal().Msgf("Invalid -filter-status: %s", err)
 		return
 	}
 
@@ -74,13 +77,18 @@ func main() {
 		cfg.VerifyInjection = true
 	}
 
-	// Flags that are accepted but have no implementation yet: say so instead
-	// of silently ignoring them.
-	if cfg.MaxDepth != 1 {
-		gologger.Warning().Msg("-depth is not implemented yet; ignoring")
+	// Without -vf the generated URLs are printed unsent, but only a response
+	// has a status.
+	if len(statusFilter) > 0 && !cfg.VerifyInjection {
+		gologger.Info().Msg("-filter-status requires sending requests; each generated URL will be requested")
 	}
-	if cfg.FilterStatusCodes != "" {
-		gologger.Warning().Msg("-filter-status is not implemented yet; ignoring")
+	if cfg.Headless && !cfg.ExtractParams {
+		gologger.Info().Msg("-headless is for parameter extraction; enabling -extract")
+		cfg.ExtractParams = true
+	}
+	if cfg.MaxDepth > 1 && !cfg.ExtractParams {
+		gologger.Info().Msg("-depth is for parameter extraction; enabling -extract")
+		cfg.ExtractParams = true
 	}
 	if cfg.ChunkSize < 1 {
 		cfg.ChunkSize = 1
@@ -100,6 +108,11 @@ func main() {
 			return
 		}
 		gologger.Info().Msgf("Loaded %d custom patterns", len(customPatterns))
+	}
+	if unknown := detector.UnknownChecks(cfg.DisabledChecks, customPatterns); len(unknown) > 0 {
+		gologger.Fatal().Msgf("Unknown -disable-checks %s (use %s, or a -custom-patterns name)",
+			strings.Join(unknown, ", "), strings.Join(detector.CheckNames, ", "))
+		return
 	}
 
 	// Drop empty fuzz values (e.g. from a trailing comma): "" is contained in
@@ -209,6 +222,37 @@ func main() {
 	// Initialize statistics
 	stats := models.NewStats()
 
+	// The list is read twice, streaming: first to learn every site's
+	// parameter names (hidden/reusable classification, -rp), then to fuzz.
+	// Stdin and pipes are spooled to a temporary file so they can be too.
+	listPath, removeList, err := input.Rereadable(cfg.UrlList)
+	if err != nil {
+		gologger.Fatal().Msgf("Error opening URL list: %s", err)
+		return
+	}
+	var renderer fuzzer.Renderer
+	cleanup := removeList
+	if cfg.Headless {
+		b, err := startBrowser(cfg, httpClient)
+		if err != nil {
+			removeList()
+			gologger.Fatal().Msgf("Could not start the browser for -headless: %s", err)
+			return
+		}
+		renderer = b
+		cleanup = func() { b.Close(); removeList() }
+	}
+	defer cleanup()
+	// Ctrl+C skips deferred calls; don't leave the browser or the spooled
+	// list behind.
+	interrupted := make(chan os.Signal, 1)
+	signal.Notify(interrupted, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-interrupted
+		cleanup()
+		os.Exit(130)
+	}()
+
 	// Initialize fuzzer
 	gologger.Debug().Msg("Initializing fuzzer...")
 	fuzzOptions := fuzzer.FuzzOptions{
@@ -231,6 +275,9 @@ func main() {
 		ReuseParams:          cfg.ReuseParams,
 		ChunkSize:            cfg.ChunkSize,
 		CustomPatterns:       customPatterns,
+		StatusFilter:         statusFilter,
+		CrawlDepth:           cfg.MaxDepth,
+		Renderer:             renderer,
 	}
 	fuzz := fuzzer.New(httpClient, writer, fuzzOptions, stats)
 
@@ -244,23 +291,6 @@ func main() {
 		printConfig(cfg)
 	}
 
-	// The list is read twice, streaming: first to learn every site's
-	// parameter names (hidden/reusable classification, -rp), then to fuzz.
-	// Stdin and pipes are spooled to a temporary file so they can be too.
-	listPath, cleanup, err := input.Rereadable(cfg.UrlList)
-	if err != nil {
-		gologger.Fatal().Msgf("Error opening URL list: %s", err)
-		return
-	}
-	defer cleanup()
-	// Ctrl+C skips deferred calls; don't leave the spooled list behind.
-	interrupted := make(chan os.Signal, 1)
-	signal.Notify(interrupted, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		<-interrupted
-		cleanup()
-		os.Exit(130)
-	}()
 	total := 0
 	firstPass := input.NewEndpointSet()
 	err = input.ForEach(listPath, func(u string) {
@@ -271,6 +301,7 @@ func main() {
 		total++
 	})
 	if err != nil {
+		cleanup()
 		gologger.Fatal().Msgf("Error reading URL list: %s", err)
 		return
 	}
@@ -329,6 +360,29 @@ func main() {
 	}
 }
 
+const (
+	// maxTabs bounds the browser's memory: every tab is a process of its own.
+	maxTabs = 8
+	// minRenderTime is the least time a page gets to finish, whatever -t says.
+	minRenderTime = 15 * time.Second
+)
+
+// startBrowser starts the browser for -headless with the HTTP options of c.
+func startBrowser(cfg *config.Config, c *client.Client) (*browser.Browser, error) {
+	headers, userAgent := c.Identity()
+	return browser.New(browser.Options{
+		Path:          cfg.BrowserPath,
+		Proxy:         cfg.Proxy,
+		UserAgent:     userAgent,
+		Headers:       headers,
+		Cookies:       cfg.Cookies,
+		SkipSSLVerify: cfg.SkipSSLVerify,
+		Timeout:       max(minRenderTime, time.Duration(cfg.RequestTimeout)*time.Second),
+		MaxTabs:       min(max(cfg.Concurrency, 1), maxTabs),
+		Throttle:      c.Wait,
+	})
+}
+
 // maxLineSize caps a single input line (very long parameter names would
 // otherwise exceed the scanner's 64KB default and abort the run).
 const maxLineSize = 4 * 1024 * 1024
@@ -373,7 +427,7 @@ func printBanner() {
 `
 	// Banner goes to stderr; stdout carries results only.
 	fmt.Fprintln(os.Stderr, banner)
-	gologger.Info().Msgf("X9 version %s (build: %s, commit: %s)", version, buildNumber, commitHash)
+	gologger.Info().Msgf("X9 version %s (build: %s, commit: %s, built: %s)", version, buildNumber, commitHash, buildTime)
 }
 
 // Print configuration summary
@@ -386,6 +440,7 @@ func printConfig(cfg *config.Config) {
 	gologger.Info().Msgf("Value Strategy: %s", cfg.ValueStrategy)
 	gologger.Info().Msgf("Verify Injection: %v", cfg.VerifyInjection)
 	gologger.Info().Msgf("Extract Parameters: %v", cfg.ExtractParams)
+	gologger.Info().Msgf("Headless Browser: %v", cfg.Headless)
 	gologger.Info().Msgf("Parameter Types: %s", cfg.ParamTypes)
 	gologger.Info().Msgf("Output Format: %s", cfg.OutputFormat)
 

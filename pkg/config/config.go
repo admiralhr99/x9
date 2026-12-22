@@ -1,7 +1,11 @@
 package config
 
 import (
+	"errors"
+	"fmt"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/projectdiscovery/goflags"
 	"github.com/projectdiscovery/gologger"
@@ -21,6 +25,8 @@ type Config struct {
 	VerifyInjection      bool
 	ExtractParams        bool
 	MaxDepth             int
+	Headless             bool
+	BrowserPath          string
 	SmartInjection       bool
 	ParamTypes           string
 	DetectionSensitivity int
@@ -88,8 +94,10 @@ func Parse() (*Config, error) {
 		flagSet.StringVarP(&config.ValueStrategy, "val-strategy", "vs", "suffix", "Value strategy: suffix, prefix, replace"),
 		flagSet.BoolVarP(&config.VerifyInjection, "verify", "vf", false, "Verify successful injections"),
 		flagSet.BoolVarP(&config.ExtractParams, "extract", "e", false, "Extract parameters from URLs and HTML forms"),
-		flagSet.IntVarP(&config.MaxDepth, "depth", "d", 1, "Maximum crawl depth for parameter discovery (not implemented yet)"),
-		flagSet.BoolVarP(&config.SmartInjection, "smart", "sm", false, "Also report hidden and reusable fields found with -e that are not reflected"),
+		flagSet.IntVarP(&config.MaxDepth, "depth", "d", 1, "Crawl depth for -e: 1 reads only the page itself, 2 also the pages it links to on the same host, and so on"),
+		flagSet.BoolVarP(&config.Headless, "headless", "hl", false, "Read pages for -e and -d in a headless Chrome/Chromium, after their JavaScript ran"),
+		flagSet.StringVarP(&config.BrowserPath, "browser-path", "bp", "", "Browser to run for -headless (default: an installed Chrome, Chromium or Edge)"),
+		flagSet.BoolVarP(&config.SmartInjection, "smart", "sm", false, "Keep the default value of fields found with -e (payload added per -vs), and report hidden and reusable ones that are not reflected"),
 		flagSet.StringVarP(&config.ParamTypes, "param-types", "pt", "all", "Parameter types to test: normal, reusable, hidden, external (all -p names), all"),
 		flagSet.BoolVarP(&config.ReuseParams, "reuse-params", "rp", false, "Also test each URL with the parameter names seen on other URLs of the same site"),
 		flagSet.IntVarP(&config.ChunkSize, "chunk", "ck", 1, "Added parameters per request; a hit is re-tested one parameter at a time with -vf"),
@@ -113,7 +121,7 @@ func Parse() (*Config, error) {
 		flagSet.IntVarP(&config.RateLimit, "rate-limit", "rl", 0, "Maximum requests per second (0 for unlimited)"),
 		flagSet.IntVarP(&config.RetryCount, "retry", "r", 1, "Number of times to retry failed requests"),
 		flagSet.IntVarP(&config.RetryWaitTime, "retry-wait", "rw", 2, "Seconds to wait between retries"),
-		flagSet.StringVarP(&config.FilterStatusCodes, "filter-status", "fs", "", "Filter results by status codes (e.g., 200,301-399) (not implemented yet)"),
+		flagSet.StringVarP(&config.FilterStatusCodes, "filter-status", "fs", "", "Only output results with these response status codes (e.g., 200,301-399)"),
 	)
 
 	// Output options
@@ -215,4 +223,35 @@ func boolToString(b bool) string {
 
 func intToString(i int) string {
 	return strconv.Itoa(i)
+}
+
+// Validate rejects option values that would otherwise be ignored or silently
+// change the run, such as a mistyped strategy or parameter type.
+func (c *Config) Validate() error {
+	oneOf := func(flag, value string, allowed ...string) error {
+		if slices.Contains(allowed, value) {
+			return nil
+		}
+		return fmt.Errorf("invalid %s %q (use %s)", flag, value, strings.Join(allowed, ", "))
+	}
+	errs := []error{
+		oneOf("-gen-strategy", c.GenerationStrategy, "combine", "replace", "add"),
+		oneOf("-val-strategy", c.ValueStrategy, "suffix", "prefix", "replace"),
+		oneOf("-format", c.OutputFormat, "url", "json", "nuclei", "raw"),
+	}
+	if c.InjectPoint != "" {
+		errs = append(errs, oneOf("-inject-point", c.InjectPoint, "query", "body", "json", "header"))
+	}
+	for _, t := range strings.Split(c.ParamTypes, ",") {
+		if t = strings.TrimSpace(t); t != "" {
+			errs = append(errs, oneOf("-param-types", t, "normal", "reusable", "hidden", "external", "all"))
+		}
+	}
+	if c.MaxDepth < 1 {
+		errs = append(errs, fmt.Errorf("invalid -depth %d (1 is the page itself, 2 adds the pages it links to)", c.MaxDepth))
+	}
+	if c.BrowserPath != "" && !c.Headless {
+		errs = append(errs, errors.New("-browser-path needs -headless"))
+	}
+	return errors.Join(errs...)
 }

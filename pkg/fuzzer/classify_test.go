@@ -209,9 +209,10 @@ func TestChunkInjectPoints(t *testing.T) {
 			if len(d) != 1 || d[0].Parameter != "X-B" || d[0].InjectPoint != point {
 				t.Fatalf("dangerous = %+v, want only X-B", d)
 			}
-			// Two chunks, then the three parameters of the one that hit.
-			if n := requests.Load(); n != 5 {
-				t.Errorf("sent %d requests, want 5", n)
+			// One to see whether the server takes three at once, two chunks,
+			// then the three parameters of the one that hit.
+			if n := requests.Load(); n != 6 {
+				t.Errorf("sent %d requests, want 6", n)
 			}
 		})
 	}

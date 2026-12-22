@@ -114,3 +114,35 @@ func TestKeepAlive(t *testing.T) {
 		t.Fatalf("opened %d connections for 5 requests, want 1", n)
 	}
 }
+
+// Regression: -H splits on commas, and the pieces without a colon were thrown
+// away, so "Accept: a/b, c/d" was sent as "Accept: a/b".
+func TestHeaderValueWithComma(t *testing.T) {
+	c, err := New(Options{Headers: "X-Forwarded-For: 1.1.1.1, 2.2.2.2,X-Two: b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.headers["X-Forwarded-For"]; got != "1.1.1.1, 2.2.2.2" {
+		t.Errorf("X-Forwarded-For = %q", got)
+	}
+	if got := c.headers["X-Two"]; got != "b" {
+		t.Errorf("X-Two = %q", got)
+	}
+}
+
+// The browser sends the same identity as the client: the user's own headers
+// and User-Agent, but not the client's Accept defaults.
+func TestIdentity(t *testing.T) {
+	c, err := New(Options{Headers: "X-Team: red, Authorization: Bearer a,b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	headers, ua := c.Identity()
+	if len(headers) != 2 || headers["X-Team"] != "red" || headers["Authorization"] != "Bearer a,b" || !strings.HasPrefix(ua, "Mozilla/5.0") {
+		t.Errorf("got %v, %q", headers, ua)
+	}
+	c, _ = New(Options{UserAgent: "one", Headers: "user-agent: two"})
+	if headers, ua := c.Identity(); ua != "two" || len(headers) != 0 {
+		t.Errorf("-H User-Agent: got %v, %q", headers, ua)
+	}
+}

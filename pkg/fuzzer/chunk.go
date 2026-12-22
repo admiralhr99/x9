@@ -10,11 +10,10 @@ import (
 
 // generate builds the requests for one page. The URL's own parameters are
 // always changed one at a time, so pages that need every parameter and value
-// keep loading. With ChunkSize > 1 the added parameters (wordlist, reused,
-// extracted) go ChunkSize per request, all carrying the same payload; a hit is
+// keep loading. With size > 1 the added parameters (wordlist, reused,
+// extracted) go size per request, all carrying the same payload; a hit is
 // later re-tested one parameter at a time (splitChunk).
-func (f *Fuzzer) generate(page *url.URL, params []models.ParameterInfo) []models.FuzzResult {
-	size := f.options.ChunkSize
+func (f *Fuzzer) generate(page *url.URL, params []models.ParameterInfo, size int) []models.FuzzResult {
 	if size <= 1 {
 		return f.generateFor(page, params, f.options.FuzzValues)
 	}
@@ -68,11 +67,14 @@ func (f *Fuzzer) generateFor(page *url.URL, params []models.ParameterInfo, value
 }
 
 // chunkRequest puts every parameter of chunk into one request with payload.
-// Added parameters have no original value, so every -vs gives the payload.
+// Added parameters have no original value, so every -vs gives the payload,
+// except for fields whose default value -sm keeps.
 func (f *Fuzzer) chunkRequest(page *url.URL, chunk []models.ParameterInfo, payload string) models.FuzzResult {
 	names := make([]string, len(chunk))
+	values := make(map[string]string, len(chunk))
 	for i, p := range chunk {
 		names[i] = p.Name
+		values[p.Name] = applyValueStrategy(p.Value, payload, f.options.ValueStrategy)
 	}
 	r := models.FuzzResult{
 		Parameter:       strings.Join(names, ","),
@@ -91,25 +93,21 @@ func (f *Fuzzer) chunkRequest(page *url.URL, chunk []models.ParameterInfo, paylo
 			q = url.Values{} // replace sends only the tested parameters
 		}
 		for _, n := range names {
-			q.Set(n, payload)
+			q.Set(n, values[n])
 		}
 		u.RawQuery = q.Encode()
 		r.URL = u.String()
 	case PointBody:
 		form := url.Values{}
 		for _, n := range names {
-			form.Set(n, payload)
+			form.Set(n, values[n])
 		}
 		r.URL, r.InjectPoint = page.String(), PointBody
 		r.Method = methodOr(f.options.Method, "POST")
 		r.Body = form.Encode()
 		r.ContentType = "application/x-www-form-urlencoded"
 	case PointJSON:
-		obj := make(map[string]string, len(names))
-		for _, n := range names {
-			obj[n] = payload
-		}
-		b, _ := json.Marshal(obj) // map[string]string always marshals
+		b, _ := json.Marshal(values) // map[string]string always marshals
 		r.URL, r.InjectPoint = page.String(), PointJSON
 		r.Method = methodOr(f.options.Method, "POST")
 		r.Body = string(b)
@@ -118,10 +116,7 @@ func (f *Fuzzer) chunkRequest(page *url.URL, chunk []models.ParameterInfo, paylo
 		r.URL, r.InjectPoint = page.String(), PointHeader
 		r.Method = methodOr(f.options.Method, "GET")
 		r.InjectHeader = r.Parameter
-		r.ExtraHeaders = make(map[string]string, len(names))
-		for _, n := range names {
-			r.ExtraHeaders[n] = payload
-		}
+		r.ExtraHeaders = values
 	}
 	return r
 }

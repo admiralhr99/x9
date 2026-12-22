@@ -6,6 +6,7 @@ import (
 	"hash/fnv"
 	"io"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -498,4 +499,23 @@ func inputSampleRegex(fuzz string) *regexp.Regexp {
 
 func templateSampleRegex(fuzz string) *regexp.Regexp {
 	return regexp.MustCompile("`.*" + regexp.QuoteMeta(fuzz) + ".*`")
+}
+
+// CheckNames are the built-in checks that -dc can disable.
+var CheckNames = []string{
+	"javascript", "html_attribute", "html_tag", "double_quote",
+	"single_quote", "template_literal", "input_value",
+}
+
+// UnknownChecks returns the names that match neither a built-in check nor a
+// custom pattern.
+func UnknownChecks(names []string, custom map[string]string) []string {
+	var unknown []string
+	for _, n := range names {
+		n = strings.TrimSpace(n)
+		if _, ok := custom[n]; n != "" && !ok && !slices.Contains(CheckNames, n) {
+			unknown = append(unknown, n)
+		}
+	}
+	return unknown
 }

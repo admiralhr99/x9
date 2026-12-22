@@ -135,9 +135,14 @@ func (f *Fuzzer) buildParamList(page *url.URL, existing map[string][]string, dis
 
 	for _, p := range discovered {
 		f.registry.observe(site, p.Name)
-		// -e caches one page's fields per site; on another page they are reusable.
+		// A field of a crawled page (-d) is reusable on this one.
 		if p.Type == TypeNormal && !samePage(p.SourceURL, page) {
 			p.Type = TypeReusable
+		}
+		// Only -sm builds on a field's default value; otherwise the payload is
+		// sent on its own.
+		if !f.options.SmartInjection {
+			p.Value = ""
 		}
 		add(p)
 	}
