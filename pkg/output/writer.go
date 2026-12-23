@@ -34,6 +34,40 @@ const (
 	FormatRaw Format = "raw"
 )
 
+// counts are the results a writer has written, for the summary at its end.
+type counts struct {
+	dangerous, reflected, reacted, total int
+}
+
+func (c *counts) add(resultType string) {
+	c.total++
+	switch resultType {
+	case "dangerous":
+		c.dangerous++
+	case "reflected":
+		c.reflected++
+	case "reacted":
+		c.reacted++
+	}
+}
+
+// print logs the summary, except in raw mode, or if there is nothing to tell.
+func (c *counts) print(format Format, verbose bool) {
+	if format == FormatRaw || (!verbose && c.dangerous+c.reflected+c.reacted == 0) {
+		return
+	}
+	gologger.Info().Msgf("Output Summary: %d results", c.total)
+	if c.dangerous > 0 {
+		gologger.Info().Msgf("Found %d potentially vulnerable parameters", c.dangerous)
+	}
+	if c.reflected > 0 {
+		gologger.Info().Msgf("Found %d parameters with reflections", c.reflected)
+	}
+	if c.reacted > 0 {
+		gologger.Info().Msgf("Found %d parameters that changed the response", c.reacted)
+	}
+}
+
 // FileWriter writes results to a file and/or console
 type FileWriter struct {
 	file          *os.File
@@ -43,11 +77,7 @@ type FileWriter struct {
 	uniqueResults *seenSet
 	allowDupes    bool // -id=false
 	statsOnly     bool // -so: no per-result console lines
-	stats         struct {
-		dangerous int
-		reflected int
-		total     int
-	}
+	stats         counts
 }
 
 // SetIgnoreDuplicates controls whether repeated results are dropped (default true).
@@ -97,7 +127,7 @@ func (w *FileWriter) Write(result models.FuzzResult) {
 			return
 		}
 	}
-	w.stats.total++
+	w.stats.add(result.Type)
 
 	output := formatResult(result, w.format)
 
@@ -135,12 +165,6 @@ func (w *FileWriter) Write(result models.FuzzResult) {
 				}
 			}
 		}
-	}
-	switch result.Type {
-	case "dangerous":
-		w.stats.dangerous++
-	case "reflected":
-		w.stats.reflected++
 	}
 
 	// In raw format, only output to console if no file is specified
@@ -209,18 +233,7 @@ func (w *FileWriter) Close() {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
 
-	// Print summary if not in silent mode and not in raw mode
-	if (w.verbose || w.stats.dangerous > 0 || w.stats.reflected > 0) && w.format != FormatRaw {
-		gologger.Info().Msgf("Output Summary: %d total URLs processed", w.stats.total)
-
-		if w.stats.dangerous > 0 {
-			gologger.Info().Msgf("Found %d potentially vulnerable parameters", w.stats.dangerous)
-		}
-
-		if w.stats.reflected > 0 {
-			gologger.Info().Msgf("Found %d parameters with reflections", w.stats.reflected)
-		}
-	}
+	w.stats.print(w.format, w.verbose)
 
 	if w.file != nil {
 		if err := w.file.Close(); err != nil {
@@ -239,11 +252,7 @@ type ConsoleWriter struct {
 	uniqueResults *seenSet
 	allowDupes    bool // -id=false
 	statsOnly     bool // -so
-	stats         struct {
-		dangerous int
-		reflected int
-		total     int
-	}
+	stats         counts
 }
 
 // NewConsoleWriter creates a new ConsoleWriter
@@ -288,14 +297,7 @@ func (w *ConsoleWriter) Write(result models.FuzzResult) {
 		}
 	}
 
-	w.stats.total++
-	switch result.Type {
-	case "dangerous":
-		w.stats.dangerous++
-	case "reflected":
-		w.stats.reflected++
-	}
-
+	w.stats.add(result.Type)
 	if w.statsOnly {
 		return
 	}
@@ -307,18 +309,7 @@ func (w *ConsoleWriter) Close() {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
 
-	// Print summary if not in silent mode and not in raw mode
-	if (w.verbose || w.stats.dangerous > 0 || w.stats.reflected > 0) && w.format != FormatRaw {
-		gologger.Info().Msgf("Output Summary: %d total URLs processed", w.stats.total)
-
-		if w.stats.dangerous > 0 {
-			gologger.Info().Msgf("Found %d potentially vulnerable parameters", w.stats.dangerous)
-		}
-
-		if w.stats.reflected > 0 {
-			gologger.Info().Msgf("Found %d parameters with reflections", w.stats.reflected)
-		}
-	}
+	w.stats.print(w.format, w.verbose)
 }
 
 // dedupeKey distinguishes results. For query injection (the default) the URL

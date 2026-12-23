@@ -117,7 +117,7 @@ func (d *Detector) analyzeReflection(body, fuzzValue string) models.ReflectionCo
 		context.Location = "JavaScript variable or string"
 
 		// Extract a sample of the reflection with context
-		context.Sample = d.extractContextSample(body, fuzzValue, jsSampleRegex(fuzzValue))
+		context.Sample = d.extractContextSample(body, fuzzValue, jsSampleRegex(fuzzValue), jsObjectRegex(fuzzValue))
 
 		return context
 	}
@@ -227,11 +227,7 @@ func (d *Detector) isInJavaScriptContext(body, fuzzValue string) bool {
 }
 
 func (d *Detector) isInHTMLAttributeContext(body, fuzzValue string) bool {
-	if htmlAttrSampleRegex(fuzzValue).MatchString(body) {
-		return true
-	}
-	// Event handlers are checked explicitly at higher sensitivity
-	return d.options.Sensitivity > 6 && eventAttrRegex(fuzzValue).MatchString(body)
+	return htmlAttrSampleRegex(fuzzValue).MatchString(body)
 }
 
 func (d *Detector) isInHTMLTagContext(body, fuzzValue string) bool {
@@ -288,10 +284,13 @@ func (d *Detector) truncateSample(sample string) string {
 	return sample
 }
 
-func (d *Detector) extractContextSample(body, fuzzValue string, regex *regexp.Regexp) string {
-	matches := regex.FindStringSubmatch(body)
-	if len(matches) > 0 {
-		return d.truncateSample(matches[0])
+// extractContextSample returns what the first matching regex found, or the text
+// around the payload.
+func (d *Detector) extractContextSample(body, fuzzValue string, regexes ...*regexp.Regexp) string {
+	for _, regex := range regexes {
+		if match := regex.FindString(body); match != "" {
+			return d.truncateSample(match)
+		}
 	}
 
 	// Fallback: extract surrounding context
@@ -418,20 +417,6 @@ func (d *Detector) ClearCache() {
 }
 
 // Helper functions
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
 // calculateBodyHash returns a collision-resistant key for the body so the
 // reflection cache can't return another response's analysis.
 func calculateBodyHash(body string) string {
@@ -487,10 +472,6 @@ func jsObjectRegex(fuzz string) *regexp.Regexp {
 
 func htmlAttrSampleRegex(fuzz string) *regexp.Regexp {
 	return regexp.MustCompile(HTMLAttrContextRegex(fuzz))
-}
-
-func eventAttrRegex(fuzz string) *regexp.Regexp {
-	return regexp.MustCompile(`<\w+[^>]+on\w+\s*=\s*` + attrValueUpTo(fuzz))
 }
 
 func inputSampleRegex(fuzz string) *regexp.Regexp {

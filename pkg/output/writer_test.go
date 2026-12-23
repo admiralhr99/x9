@@ -1,10 +1,16 @@
 package output
 
 import (
+	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/projectdiscovery/gologger"
+	"github.com/projectdiscovery/gologger/formatter"
+	"github.com/projectdiscovery/gologger/levels"
 
 	"github.com/admiralhr99/x9/internal/models"
 )
@@ -87,5 +93,41 @@ func TestSeenSetIsBounded(t *testing.T) {
 	}
 	if !s.add("d") || len(s.seen) != 1 {
 		t.Errorf("after the cap: %d entries, want 1", len(s.seen))
+	}
+}
+
+type logLines []string
+
+func (l *logLines) Write(data []byte, _ levels.Level) { *l = append(*l, string(data)) }
+
+// Regression: the closing summary left out parameters found with -diff, and
+// called the number of results "URLs processed".
+func TestSummaryCountsEveryFinding(t *testing.T) {
+	var log logLines
+	old := gologger.DefaultLogger
+	gologger.DefaultLogger = &gologger.Logger{}
+	defer func() { gologger.DefaultLogger = old }()
+	gologger.DefaultLogger.SetFormatter(formatter.NewCLI(true))
+	gologger.DefaultLogger.SetWriter(&log)
+	gologger.DefaultLogger.SetMaxLevel(levels.LevelInfo)
+
+	file, err := NewFileWriter(filepath.Join(t.TempDir(), "out"), FormatURL, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	console := NewConsoleWriter(false)
+	console.SetStatsOnly(true)
+	for name, w := range map[string]Writer{"file": file, "console": console} {
+		for i, typ := range []string{"dangerous", "reflected", "reacted", "reacted", "original"} {
+			w.Write(models.FuzzResult{Type: typ, URL: fmt.Sprintf("https://t.com/?a=%d", i)})
+		}
+		log = nil
+		w.Close()
+		got := strings.Join(log, "\n")
+		for _, want := range []string{"5 results", "1 potentially vulnerable", "1 parameters with reflections", "2 parameters that changed the response"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("%s: %q not in summary:\n%s", name, want, got)
+			}
+		}
 	}
 }
