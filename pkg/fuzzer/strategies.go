@@ -14,13 +14,9 @@ type Strategy interface {
 // newStrategy creates a new strategy based on the strategy name
 func newStrategy(strategyName, valueStrategy string) Strategy {
 	switch strategyName {
-	case "combine":
-		return &CombineStrategy{ValueStrategy: valueStrategy}
 	case "replace":
 		return &ReplaceStrategy{ValueStrategy: valueStrategy}
-	case "add":
-		return &AddStrategy{ValueStrategy: valueStrategy}
-	default:
+	default: // "combine", "add"
 		return &CombineStrategy{ValueStrategy: valueStrategy}
 	}
 }
@@ -48,68 +44,32 @@ func generateURL(parsedURL *url.URL, param, value string) string {
 	return newURL.String()
 }
 
-// CombineStrategy combines existing parameters with fuzz values and adds new parameters
+// CombineStrategy fuzzes the existing and the new parameters, one at a time, and
+// keeps the rest of the URL's query. It is what both "combine" and "add" do.
 type CombineStrategy struct {
 	ValueStrategy string
 }
 
-// GenerateFuzzedURLs implements the Strategy interface for CombineStrategy
+// GenerateFuzzedURLs implements the Strategy interface for CombineStrategy. The
+// results are in the order of params, and the URL's own parameters are only
+// fuzzed if they are in it, so the -pt filter applies to them too.
 func (s *CombineStrategy) GenerateFuzzedURLs(parsedURL *url.URL, params []models.ParameterInfo, fuzzValues []string) []models.FuzzResult {
 	var results []models.FuzzResult
-
-	// Keep track of which parameters are existing vs. new
-	existingParams := make(map[string]string)
 	query := parsedURL.Query()
-	for k, v := range query {
-		if len(v) > 0 {
-			existingParams[k] = v[0]
-		} else {
-			existingParams[k] = ""
+	for _, param := range params {
+		original := param.Value
+		if v := query[param.Name]; len(v) > 0 {
+			original = v[0]
 		}
-	}
-
-	// Fuzz existing parameters. Only those still in params are fuzzed, so the
-	// -pt filter applies to the URL's own parameters too.
-	for param, value := range existingParams {
-		paramType, ok := "", false
-		for _, p := range params {
-			if p.Name == param {
-				paramType, ok = p.Type, true
-				break
-			}
-		}
-		if !ok {
-			continue
-		}
-
 		for _, fuzzValue := range fuzzValues {
-			fuzzedValue := applyValueStrategy(value, fuzzValue, s.ValueStrategy)
-			fuzzedURL := generateURL(parsedURL, param, fuzzedValue)
-
 			results = append(results, models.FuzzResult{
-				URL:           fuzzedURL,
-				Parameter:     param,
-				ParameterType: paramType,
+				URL:           generateURL(parsedURL, param.Name, applyValueStrategy(original, fuzzValue, s.ValueStrategy)),
+				Parameter:     param.Name,
+				ParameterType: param.Type,
 				Payload:       fuzzValue,
 			})
 		}
 	}
-
-	// Add new parameters
-	for _, param := range params {
-		if _, exists := existingParams[param.Name]; !exists {
-			for _, fuzzValue := range fuzzValues {
-				fuzzedURL := generateURL(parsedURL, param.Name, applyValueStrategy(param.Value, fuzzValue, s.ValueStrategy))
-				results = append(results, models.FuzzResult{
-					URL:           fuzzedURL,
-					Parameter:     param.Name,
-					ParameterType: param.Type,
-					Payload:       fuzzValue,
-				})
-			}
-		}
-	}
-
 	return results
 }
 
@@ -140,56 +100,6 @@ func (s *ReplaceStrategy) GenerateFuzzedURLs(parsedURL *url.URL, params []models
 			results = append(results, models.FuzzResult{
 				URL:           fuzzedURL,
 				Parameter:     param.Name,
-				ParameterType: param.Type,
-				Payload:       fuzzValue,
-			})
-		}
-	}
-
-	return results
-}
-
-// AddStrategy keeps existing parameters and adds new ones
-type AddStrategy struct {
-	ValueStrategy string
-}
-
-// GenerateFuzzedURLs implements the Strategy interface for AddStrategy
-func (s *AddStrategy) GenerateFuzzedURLs(parsedURL *url.URL, params []models.ParameterInfo, fuzzValues []string) []models.FuzzResult {
-	var results []models.FuzzResult
-
-	// Create a map of all parameters to fuzz
-	allParams := make(map[string]models.ParameterInfo)
-	for _, param := range params {
-		allParams[param.Name] = param
-	}
-
-	// Get existing query parameters
-	query := parsedURL.Query()
-
-	// Create a new URL that keeps existing parameters
-	newURL := *parsedURL
-
-	// Fuzz each parameter individually
-	for paramName, param := range allParams {
-		for _, fuzzValue := range fuzzValues {
-			// Start with existing query
-			newQuery := parsedURL.Query()
-
-			// Set the fuzzed parameter
-			if existingValue, exists := query[paramName]; exists && len(existingValue) > 0 {
-				fuzzedValue := applyValueStrategy(existingValue[0], fuzzValue, s.ValueStrategy)
-				newQuery.Set(paramName, fuzzedValue)
-			} else {
-				newQuery.Set(paramName, applyValueStrategy(param.Value, fuzzValue, s.ValueStrategy))
-			}
-
-			// Apply the query to the URL
-			newURL.RawQuery = newQuery.Encode()
-
-			results = append(results, models.FuzzResult{
-				URL:           newURL.String(),
-				Parameter:     paramName,
 				ParameterType: param.Type,
 				Payload:       fuzzValue,
 			})

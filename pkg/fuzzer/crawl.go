@@ -180,6 +180,7 @@ func (c *collector) add(params []models.ParameterInfo) {
 		// Copies: names and values are slices of the body, and the cache
 		// would keep all of it in memory.
 		p.Name, p.Value = strings.Clone(p.Name), strings.Clone(p.Value)
+		p.SourceURL = c.url // a shared script was read for another page
 		c.names[p.Name] = true
 		c.f.stats.AddParameter(p.Name, p.Type, c.url)
 		c.page.params = append(c.page.params, p)

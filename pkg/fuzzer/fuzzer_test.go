@@ -213,3 +213,23 @@ func TestResultCarriesSample(t *testing.T) {
 		t.Fatalf("results = %+v, want one dangerous result with a sample", w.res)
 	}
 }
+
+// Regression: a response was searched for every -v value, not only the one that
+// was sent, so x9mark" counted as reflected when the server dropped its quote.
+func TestOnlyTheSentValueCounts(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "<p>%s</p>", strings.ReplaceAll(r.FormValue("q"), `"`, ""))
+	}))
+	defer srv.Close()
+	for _, size := range []int{1, 5} {
+		f, w := newTestFuzzer(t, FuzzOptions{VerifyInjection: true, ChunkSize: size, FuzzValues: []string{"x9mark", `x9mark"`}})
+		f.FuzzURL(srv.URL+"/p", []string{"q", "other"}, false)
+		var got []string
+		for _, r := range w.res {
+			got = append(got, r.Type+" "+r.Parameter+"="+r.Payload)
+		}
+		if strings.Join(got, ", ") != "reflected q=x9mark" {
+			t.Errorf("chunks of %d: got %v, want only the value without a quote", size, got)
+		}
+	}
+}

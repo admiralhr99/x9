@@ -54,6 +54,10 @@ func (f *Fuzzer) renderPage(pageURL string) (page, bool) {
 		gologger.Warning().Msgf("%s loads too much JavaScript; %d scripts were not read", pageURL, p.Skipped)
 	}
 
+	var site string
+	if u, err := url.Parse(pageURL); err == nil {
+		site = siteKey(u)
+	}
 	c := f.collect(pageURL)
 	for _, d := range docs {
 		c.add(f.extractor.ExtractHiddenParameters(d.HTML, pageURL))
@@ -70,9 +74,10 @@ func (f *Fuzzer) renderPage(pageURL string) (page, bool) {
 		// Many sites serve their code from a domain of its own (fbcdn.net), so
 		// only the scripts of well-known services are left out.
 		if u, err := url.Parse(s.URL); own(s.URL) || (err == nil && !utils.IsThirdParty(u.Hostname())) {
-			// Pages of a site share their scripts; read each one once.
+			// Pages of a site share their scripts; read each one once. Another
+			// site needs its own reading: the URLs of other sites are left out.
 			sum := sha256.Sum256([]byte(s.Source))
-			c.add(f.pages.get("script:"+string(sum[:]), func() page {
+			c.add(f.pages.get("script:"+site+":"+string(sum[:]), func() page {
 				sc := f.collect(pageURL)
 				sc.add(f.extractor.ExtractScriptParameters(s.Source, pageURL))
 				return sc.page
