@@ -91,7 +91,7 @@ func Parse() (*Config, error) {
 	// Fuzzing options
 	flagSet.CreateGroup("fuzzing", "Fuzzing",
 		flagSet.StringVarP(&config.FuzzValues, "values", "v", `<b/admiralinjected,"admiralinjected",'admiralinjected'`, "Fuzz values separated by comma"),
-		flagSet.StringVarP(&config.GenerationStrategy, "gen-strategy", "gs", "combine", "Generation strategy: combine, replace, add"),
+		flagSet.StringVarP(&config.GenerationStrategy, "gen-strategy", "gs", "combine", "Generation strategy: combine, replace, add (same as combine)"),
 		flagSet.StringVarP(&config.ValueStrategy, "val-strategy", "vs", "suffix", "Value strategy: suffix, prefix, replace"),
 		flagSet.BoolVarP(&config.VerifyInjection, "verify", "vf", false, "Verify successful injections"),
 		flagSet.BoolVarP(&config.ExtractParams, "extract", "e", false, "Extract parameters from URLs and HTML forms"),
@@ -111,13 +111,15 @@ func Parse() (*Config, error) {
 	)
 
 	// HTTP options
+	// Values keep their commas; -H can be given several times.
+	var headers goflags.StringSlice
 	flagSet.CreateGroup("http", "HTTP Options",
 		flagSet.IntVarP(&config.Concurrency, "concurrency", "c", 10, "Number of concurrent requests"),
-		flagSet.IntVarP(&config.RequestTimeout, "timeout", "t", 10, "Request timeout in seconds"),
+		flagSet.IntVarP(&config.RequestTimeout, "timeout", "t", 10, "Request timeout in seconds (0 for none)"),
 		flagSet.BoolVarP(&config.FollowRedirects, "follow-redirects", "f", true, "Follow redirects"),
 		flagSet.BoolVarP(&config.SkipSSLVerify, "insecure", "k", true, "Skip SSL certificate verification"),
 		flagSet.StringVarP(&config.Proxy, "proxy", "x", "", "Proxy URL (e.g., http://127.0.0.1:8080)"),
-		flagSet.StringVarP(&config.Headers, "headers", "H", "", "Custom headers as key:value separated by comma"),
+		flagSet.StringSliceVarP(&headers, "headers", "H", nil, "Custom header as key:value; repeat it or separate several by comma", goflags.StringSliceOptions),
 		flagSet.StringVarP(&config.Cookies, "cookies", "C", "", "Cookies as key=value separated by semicolon"),
 		flagSet.StringVarP(&config.UserAgent, "user-agent", "ua", "", "Custom User-Agent string"),
 		flagSet.IntVarP(&config.RateLimit, "rate-limit", "rl", 0, "Maximum requests per second (0 for unlimited)"),
@@ -156,6 +158,7 @@ func Parse() (*Config, error) {
 	if err := flagSet.Parse(); err != nil {
 		return nil, err
 	}
+	config.Headers = strings.Join(headers, ",")
 
 	// Configure logging based on verbosity
 	if config.Silent {
@@ -248,6 +251,26 @@ func (c *Config) Validate() error {
 		if t = strings.TrimSpace(t); t != "" {
 			errs = append(errs, oneOf("-param-types", t, "normal", "reusable", "hidden", "external", "all"))
 		}
+	}
+	for _, n := range []struct {
+		flag       string
+		value, min int
+	}{
+		{"-concurrency", c.Concurrency, 1},
+		{"-timeout", c.RequestTimeout, 0},
+		{"-retry", c.RetryCount, 0},
+		{"-retry-wait", c.RetryWaitTime, 0},
+		{"-rate-limit", c.RateLimit, 0},
+		{"-learn-requests", c.LearnRequests, 1},
+		{"-max-sample", c.MaxSampleLength, 1},
+		{"-sensitivity", c.DetectionSensitivity, 1},
+	} {
+		if n.value < n.min {
+			errs = append(errs, fmt.Errorf("invalid %s %d (at least %d)", n.flag, n.value, n.min))
+		}
+	}
+	if c.DetectionSensitivity > 10 {
+		errs = append(errs, fmt.Errorf("invalid -sensitivity %d (at most 10)", c.DetectionSensitivity))
 	}
 	if c.MaxDepth < 1 {
 		errs = append(errs, fmt.Errorf("invalid -depth %d (1 is the page itself, 2 adds the pages it links to)", c.MaxDepth))

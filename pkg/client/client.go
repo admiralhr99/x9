@@ -4,8 +4,10 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -122,13 +124,13 @@ func New(options Options) (*Client, error) {
 	var custom []string
 	if options.Headers != "" {
 		// Headers are comma-separated, but values may hold commas too: a
-		// piece without a colon continues the previous header's value.
+		// piece that is no header continues the previous header's value.
 		last := ""
 		for _, piece := range strings.Split(options.Headers, ",") {
-			name, value, ok := strings.Cut(piece, ":")
+			name, value, _ := strings.Cut(piece, ":")
 			switch {
 			case strings.TrimSpace(piece) == "":
-			case ok:
+			case startsHeader(piece):
 				last = strings.TrimSpace(name)
 				headers[last] = strings.TrimSpace(value)
 				custom = append(custom, last)
@@ -160,6 +162,18 @@ func New(options Options) (*Client, error) {
 		c.limiter = &limiter{interval: time.Second / time.Duration(options.RateLimit)}
 	}
 	return c, nil
+}
+
+// headerName matches the names HTTP allows (RFC 9110, "token").
+var headerName = regexp.MustCompile("^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
+
+// startsHeader reports whether a comma-separated piece of -H is a header of its
+// own. A part of a date, a URL or an IPv6 address has a colon as well.
+func startsHeader(piece string) bool {
+	piece = strings.TrimSpace(piece)
+	name, value, ok := strings.Cut(piece, ":")
+	return ok && headerName.MatchString(strings.TrimSpace(name)) &&
+		!strings.HasPrefix(value, "//") && net.ParseIP(piece) == nil
 }
 
 // keepsCredentials reports whether a redirect may carry the user's headers and
@@ -242,34 +256,6 @@ func (c *Client) Do(method, urlStr, body, contentType string, extraHeaders map[s
 		return resp, bodyBytes, resp.StatusCode, nil
 	}
 	return nil, nil, 0, lastErr
-}
-
-// Head performs a HEAD request to the given URL
-func (c *Client) Head(urlStr string) (*http.Response, error) {
-	// Create request
-	req, err := http.NewRequest("HEAD", urlStr, nil)
-	if err != nil {
-		return nil, fmt.Errorf("error creating request: %w", err)
-	}
-
-	// Set headers
-	for key, value := range c.headers {
-		req.Header.Set(key, value)
-	}
-
-	// Set cookies if provided
-	if c.cookies != "" {
-		req.Header.Set("Cookie", c.cookies)
-	}
-
-	// Make the request
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("error making request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	return resp, nil
 }
 
 // Identity returns the user's own headers (-H) without the User-Agent, and the

@@ -192,3 +192,23 @@ func TestRedirectsDropCustomHeaders(t *testing.T) {
 		}
 	}
 }
+
+// Regression: a colon anywhere in a piece started a new header, so a date or a
+// list of URLs was cut up and sent as headers such as "15 Nov 2026 08".
+func TestHeaderValueWithCommaAndColon(t *testing.T) {
+	for name, value := range map[string]string{
+		"Date":            "Tue, 15 Nov 2026 08:12:31 GMT",
+		"Link":            `<https://a.example>; rel="next", <https://b.example>; rel="prev"`,
+		"X-Urls":          "https://a.example/,https://b.example/",
+		"X-Forwarded-For": "2001:db8::1, 2001:db8::2",
+	} {
+		c, err := New(Options{Headers: "X-One: a," + name + ": " + value + ",X-Two:b, Host: c:80"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		headers, _ := c.Identity()
+		if len(headers) != 4 || headers[name] != value || headers["X-One"] != "a" || headers["X-Two"] != "b" || headers["Host"] != "c:80" {
+			t.Errorf("%s: got %q", name, headers)
+		}
+	}
+}
