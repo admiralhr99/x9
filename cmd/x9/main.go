@@ -25,7 +25,7 @@ import (
 
 // Version information
 var (
-	version     = "2.3.1"
+	version     = "2.3.2"
 	buildTime   = "unknown"
 	buildNumber = "unknown"
 	commitHash  = "unknown"
