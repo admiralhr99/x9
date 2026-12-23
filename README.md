@@ -95,7 +95,7 @@ x9 -nt -v '<b/mymarker,"mymarker"'
 - `-p, --params`: File containing list of parameters to test
 
 #### Fuzzing Options
-- `-v, --values`: Fuzz values separated by comma (default: `<b/admiralinjected,"admiralinjected",'admiralinjected'`)
+- `-v, --values`: Fuzz values separated by comma (default: `<b/admiralinjected,"admiralinjected",'admiralinjected'`). Repeat it for more (`-v aaa -v bbb`). A value cannot contain a comma, and a space after a comma belongs to the value
 - `-gs, --gen-strategy`: Generation strategy (default: combine). `combine` tests the URL's own and the added parameters one at a time and keeps the rest of the query, `replace` sends only the tested parameter, `add` is the same as `combine`
 - `-vs, --val-strategy`: Value strategy: suffix, prefix, replace (default: suffix)
 - `-vf, --verify`: Verify successful injections
@@ -128,7 +128,7 @@ x9 -nt -v '<b/mymarker,"mymarker"'
 - `-k, --insecure`: Skip SSL certificate verification (default: true)
 - `-x, --proxy`: Proxy URL (e.g., http://127.0.0.1:8080)
 - `-H, --headers`: Custom header as key:value. Repeat it for more (`-H 'X-One: a' -H 'X-Two: b'`); each value is then sent exactly as given. A single `-H` can also hold several, separated by comma; there, a piece that does not look like `Name: value` continues the previous value (`-H 'X-Forwarded-For: 1.1.1.1, 2.2.2.2'`). They follow redirects only to the same host and its subdomains, and never from https to http
-- `-C, --cookies`: Cookies as key=value separated by semicolon
+- `-C, --cookies`: Cookies as key=value separated by semicolon, or `-C` repeated
 - `-ua, --user-agent`: Custom User-Agent string
 - `-rl, --rate-limit`: Maximum requests per second (default: 0, unlimited)
 - `-fs, --filter-status`: Only output results with these response status codes, e.g. `200,301-399`. Without `-vf` this requests each generated URL to learn its status. Redirects are followed by default, so add `-f=false` to filter on 3xx
