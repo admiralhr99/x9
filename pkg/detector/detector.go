@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/admiralhr99/x9/internal/models"
+	"github.com/admiralhr99/x9/pkg/extractor"
 )
 
 // DetectorOptions contains configuration options for the detector
@@ -175,14 +176,15 @@ func (d *Detector) analyzeReflection(body, fuzzValue string) models.ReflectionCo
 		return context
 	}
 
-	if !d.isCheckDisabled("template_literal") && d.isInTemplateLiteralContext(body, fuzzValue) {
-		context.Type = "template_literal"
-		context.IsDangerous = true
-		context.Location = "JavaScript template literal"
+	if !d.isCheckDisabled("template_literal") {
+		if i := extractor.IndexInTemplate(body, fuzzValue); i >= 0 {
+			context.Type = "template_literal"
+			context.IsDangerous = true
+			context.Location = "JavaScript template literal"
+			context.Sample = d.sampleAround(body, i, len(fuzzValue))
 
-		context.Sample = d.extractContextSample(body, fuzzValue, templateSampleRegex(fuzzValue))
-
-		return context
+			return context
+		}
 	}
 
 	if !d.isCheckDisabled("input_value") && d.isInInputValueContext(body, fuzzValue) {
@@ -206,12 +208,7 @@ func (d *Detector) analyzeReflection(body, fuzzValue string) models.ReflectionCo
 
 	// Default case - reflection exists but is not in a dangerous context
 	// Extract surrounding context for the reflection
-	index := strings.Index(body, fuzzValue)
-	if index >= 0 {
-		start := max(0, index-d.options.ContextSearchDepth)
-		end := min(len(body), index+len(fuzzValue)+d.options.ContextSearchDepth)
-		context.Sample = d.truncateSample(body[start:end])
-	}
+	context.Sample = d.extractContextSample(body, fuzzValue)
 
 	return context
 }
@@ -260,12 +257,6 @@ func (d *Detector) isInSingleQuoteContext(body, fuzzValue string) bool {
 	return false
 }
 
-func (d *Detector) isInTemplateLiteralContext(body, fuzzValue string) bool {
-	pattern := "`.*" + regexp.QuoteMeta(fuzzValue) + ".*`"
-	templateRegex := regexp.MustCompile(pattern)
-	return templateRegex.MatchString(body)
-}
-
 func (d *Detector) isInInputValueContext(body, fuzzValue string) bool {
 	return inputSampleRegex(fuzzValue).MatchString(body)
 }
@@ -289,19 +280,26 @@ func (d *Detector) truncateSample(sample string) string {
 func (d *Detector) extractContextSample(body, fuzzValue string, regexes ...*regexp.Regexp) string {
 	for _, regex := range regexes {
 		if match := regex.FindString(body); match != "" {
+			if i := strings.Index(match, fuzzValue); i >= 0 && len(match) > d.options.MaxSampleLength {
+				return d.sampleAround(match, i, len(fuzzValue))
+			}
 			return d.truncateSample(match)
 		}
 	}
 
 	// Fallback: extract surrounding context
-	index := strings.Index(body, fuzzValue)
-	if index >= 0 {
-		start := max(0, index-d.options.ContextSearchDepth)
-		end := min(len(body), index+len(fuzzValue)+d.options.ContextSearchDepth)
-		return d.truncateSample(body[start:end])
+	if i := strings.Index(body, fuzzValue); i >= 0 {
+		return d.sampleAround(body, i, len(fuzzValue))
 	}
 
 	return ""
+}
+
+// sampleAround returns the length bytes of text at index with what surrounds
+// them, so that truncating the sample does not cut out the value.
+func (d *Detector) sampleAround(text string, index, length int) string {
+	depth := min(d.options.ContextSearchDepth, max(0, d.options.MaxSampleLength-length)/2)
+	return d.truncateSample(text[max(0, index-depth):min(len(text), index+length+depth)])
 }
 
 // AddCustomPattern adds a custom regex pattern for detection
@@ -476,10 +474,6 @@ func htmlAttrSampleRegex(fuzz string) *regexp.Regexp {
 
 func inputSampleRegex(fuzz string) *regexp.Regexp {
 	return regexp.MustCompile(`<input[^>]+value\s*=\s*` + attrValueUpTo(fuzz))
-}
-
-func templateSampleRegex(fuzz string) *regexp.Regexp {
-	return regexp.MustCompile("`.*" + regexp.QuoteMeta(fuzz) + ".*`")
 }
 
 // CheckNames are the built-in checks that -dc can disable.

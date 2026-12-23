@@ -67,7 +67,10 @@ func TestScriptScannerIsRobust(t *testing.T) {
 	for _, unit := range []string{"`${", "`", "'", `"\\`, "/", "/[", "/*", "${`", "}", "`${{", "<input name=", "a?b", `"?a=1"`} {
 		e := NewHTMLExtractor()
 		e.ExtractScriptParameters(unit, "http://t/")
-		e.ExtractScriptParameters(strings.Repeat(unit, 300_000/len(unit)), "http://t/")
+		long := strings.Repeat(unit, 300_000/len(unit))
+		e.ExtractScriptParameters(long, "http://t/")
+		IndexInTemplate(long, "x9mark")
+		IndexInTemplate("<script>"+long, "x9mark")
 	}
 	if d := time.Since(begin); d > 20*time.Second {
 		t.Errorf("took %s", d)

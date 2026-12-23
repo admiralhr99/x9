@@ -259,7 +259,7 @@ x9 -l urls.txt -c 40 -v 'https://redirect.example' -gs combine -vs replace -p re
 - `-vf` checks the server's response, also with `-headless`: a value that only the page's JavaScript writes into the page is not reported as a reflection.
 - With `-e -rp`, names found on pages are shared as pages are read, so URLs early in the list may miss names found later. Names in the input URLs themselves are always shared.
 - Requests are built with Go's `url.Values`, which re-encodes and sorts the query. Pages that depend on exact parameter order or encoding (e.g. signed URLs) may not load the same way.
-- The `template_literal` check is a loose heuristic; turn it off with `-dc template_literal` if it is noisy.
+- The `template_literal` check reads the scripts in a page, or the whole response if it is not HTML. In a plain text response, a value between backticks is therefore taken for one; `-dc template_literal` turns the check off.
 - A reflection inside an HTML comment, `<textarea>` or `<title>` can still be reported as `html_tag`, because the detector does not model those contexts.
 - `-diff` compares status and length only, so a parameter that swaps a text for another of the same length is missed.
 

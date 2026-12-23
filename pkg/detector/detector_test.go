@@ -387,3 +387,55 @@ func TestObjectValueSample(t *testing.T) {
 		t.Errorf("got %s %q", got.Type, got.Sample)
 	}
 }
+
+// Regression: any two backticks on the line made a template literal, and one of
+// several lines was missed.
+func TestTemplateLiteralContext(t *testing.T) {
+	const page = "<html><p>Don't</p><script>%s</script><p>it's `</p></html>"
+	in := func(js string) string { return strings.Replace(page, "%s", js, 1) }
+	for _, c := range []struct{ name, body, value, want string }{
+		{"one line", in("x = `a x9mark b`;"), "x9mark", "template_literal"},
+		{"nothing else in the literal", in("x = `x9mark`;"), "x9mark", "template_literal"},
+		{"several lines", in("x = `a\n x9mark\n b`;"), "x9mark", "template_literal"},
+		{"code in a literal", in("x = `a ${f(x9mark)} b`;"), "x9mark", "template_literal"},
+		{"literal in a literal", in("x = `a ${f(`b\nx9mark`)}`;"), "x9mark", "template_literal"},
+		{"after a literal in a literal", in("x = `a ${f(`b`)}\nx9mark`;"), "x9mark", "template_literal"},
+		{"value closes the literal", in("x = `a `x9mark b`;"), "`x9mark", "template_literal"},
+		{"value opens code", in("x = `a ${x9mark b`;"), "${x9mark", "template_literal"},
+		{"value ends the script", in("x = `a </script>x9mark b`;"), "</script>x9mark", "template_literal"},
+		{"second reflection", in("x = 1; // x9mark\ny = `\nx9mark`;"), "x9mark", "template_literal"},
+		{"second script", "<script>x = 1</script><SCRIPT type=module>y = `\nx9mark`</SCRIPT>", "x9mark", "template_literal"},
+		{"a script as the response", "cb(`a\nx9mark`)", "x9mark", "template_literal"},
+
+		{"between literals on one line", in("x = `a` + x9mark + `b`;"), "x9mark", "body"},
+		{"between literals on several lines", in("x = `a`;\ny = x9mark;\nz = `b`;"), "x9mark", "body"},
+		{"between scripts", "<script>x = `a`</script><p>x9mark</p><script>y = `b`</script>", "x9mark", "body"},
+		{"text of a page", "<p>Unknown column `x9mark` in query</p>", "x9mark", "body"},
+		{"text of a page after a line break", "\ufeff\r\n<p>Unknown column `x9mark` in query</p>", "x9mark", "body"},
+		{"text before the first tag", "Unknown column `x9mark`<script>x = 1</script>", "x9mark", "body"},
+		{"comment", in("// see `x9mark`\n/* `x9mark` */"), "x9mark", "body"},
+		{"JSON", `{"error": "Unknown column ` + "`x9mark`" + `"}`, "x9mark", "body"},
+	} {
+		if got := New().AnalyzeReflection(c.body, c.value); got.Type != c.want || got.IsDangerous != (c.want != "body") {
+			t.Errorf("%s: got %q (dangerous: %v), want %q", c.name, got.Type, got.IsDangerous, c.want)
+		}
+	}
+}
+
+// Regression: a sample from the middle of a page had "..." in the place of the
+// value. It shows the reflection that made the finding, not an earlier one.
+func TestSampleShowsTheValue(t *testing.T) {
+	long := strings.Repeat("some text ", 50)
+	for _, c := range []struct{ name, body, value, near string }{
+		{"text", "<p>" + long + "x9mark" + long + "</p>", "x9mark", "x9mark"},
+		{"tag", "<p>" + long + "<b/x9mark" + long + "</p>", "<b/x9mark", "<b/x9mark"},
+		{"attribute", `<a title="` + long + `" href="` + long + "x9mark" + long + `">`, "x9mark", "x9mark"},
+		{"template literal", "<p>x9mark</p><script>x = `\n" + long + "= x9mark" + long + "`</script>", "x9mark", "= x9mark"},
+		{"value longer than a sample", long + strings.Repeat("v", 150) + long, strings.Repeat("v", 150), "vvv...vvv"},
+	} {
+		got := New().AnalyzeReflection(c.body, c.value).Sample
+		if !strings.Contains(got, c.near) || len(got) > 103 {
+			t.Errorf("%s: sample %q", c.name, got)
+		}
+	}
+}
