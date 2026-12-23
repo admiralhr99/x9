@@ -72,7 +72,7 @@ func NewWithOptions(options *DetectorOptions) *Detector {
 // DetectReflection checks if any of the fuzz values are reflected in the response
 func (d *Detector) DetectReflection(body string, fuzzValues []string) (bool, string) {
 	for _, fuzzValue := range fuzzValues {
-		if strings.Contains(body, fuzzValue) {
+		if fuzzValue != "" && strings.Contains(body, fuzzValue) {
 			return true, fuzzValue
 		}
 	}
