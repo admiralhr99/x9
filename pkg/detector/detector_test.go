@@ -40,6 +40,13 @@ func TestDetectReflection(t *testing.T) {
 			want:       true,
 			wantValue:  "\"voorivexinjected\"",
 		},
+		{
+			name:       "An empty value is in every page",
+			body:       "<html><body>anything</body></html>",
+			fuzzValues: []string{""},
+			want:       false,
+			wantValue:  "",
+		},
 	}
 
 	for _, tt := range tests {
@@ -220,8 +227,9 @@ func TestAnalyzeReflectionConcurrent(t *testing.T) {
 // Single-quote samples come from the same pattern the context check uses.
 func TestSingleQuoteSample(t *testing.T) {
 	d := New()
-	ctx := d.AnalyzeReflection(`x = ''mymarker7'';`, `'mymarker7'`)
-	if ctx.Type != "single_quote" || !strings.Contains(ctx.Sample, "mymarker7") {
+	// The first one is not broken, so it is not the sample.
+	ctx := d.AnalyzeReflection(`a 'mymarker7' x = ''mymarker7'';`, `'mymarker7'`)
+	if ctx.Type != "single_quote" || ctx.Sample != "'mymarker7''" {
 		t.Fatalf("type=%q sample=%q", ctx.Type, ctx.Sample)
 	}
 }
