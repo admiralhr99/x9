@@ -46,7 +46,8 @@ func (e *HTMLExtractor) ExtractScriptParameters(js, sourceURL string) []models.P
 		})
 	}
 	page, _ := url.Parse(sourceURL)
-	for _, s := range jsStrings(js) {
+	texts, _ := scanJS(js)
+	for _, s := range texts {
 		if strings.Contains(s, "<") {
 			els := appendElements(nil, s, false)
 			params = append(params, formParams(els, sourceURL)...)
@@ -89,18 +90,45 @@ func ownURL(s string, page *url.URL) bool {
 	return host == "" || strings.Contains(host, placeholder) || utils.SameSite(u.Hostname(), page.Hostname())
 }
 
+// span is the part of a text from one index up to another.
+type span struct{ from, to int }
+
+// IndexInTemplate returns the index of the first value in body that starts in
+// a JavaScript template literal (`...`, including its ${code}), or -1. body is
+// a page, of which only the scripts count, or a script.
+func IndexInTemplate(body, value string) int {
+	if !strings.Contains(body, "`") {
+		return -1
+	}
+	_, scripts := splitScripts(body)
+	if len(scripts) == 0 && !strings.HasPrefix(strings.TrimLeft(body, "\ufeff \t\r\n"), "<") {
+		scripts = []span{{0, len(body)}}
+	}
+	for _, s := range scripts {
+		_, templates := scanJS(body[s.from:s.to])
+		for _, t := range templates {
+			// The value can begin with what ends the literal or the script.
+			from, to := s.from+t.from, s.from+t.to
+			if i := strings.Index(body[from:min(len(body), to+len(value))], value); i >= 0 {
+				return from + i
+			}
+		}
+	}
+	return -1
+}
+
 // splitScripts separates the text of a page's <script> elements from the rest.
-func splitScripts(page string) (markup string, scripts []string) {
+func splitScripts(page string) (markup string, scripts []span) {
 	var rest strings.Builder
 	z := html.NewTokenizer(strings.NewReader(page))
 	inScript := false
-	for {
+	for at := 0; ; at += len(z.Raw()) {
 		switch tt := z.Next(); tt {
 		case html.ErrorToken:
 			return rest.String(), scripts
 		case html.TextToken:
 			if inScript {
-				scripts = append(scripts, string(z.Raw()))
+				scripts = append(scripts, span{at, at + len(z.Raw())})
 				continue
 			}
 			rest.Write(z.Raw())
@@ -112,11 +140,12 @@ func splitScripts(page string) (markup string, scripts []string) {
 	}
 }
 
-// jsStrings returns the contents of all string literals and templates in js.
-// A regex over the whole code cannot find them: it takes the code between two
-// strings for a string.
-func jsStrings(js string) []string {
-	var out []string
+// scanJS returns the contents of all string literals and templates in js, and
+// where the templates are that are not inside another one. One that does not end
+// goes up to the end of js. A regex over the whole code cannot find them: it
+// takes the code between two strings for a string.
+func scanJS(js string) (out []string, templates []span) {
+	start := 0 // of the outermost open template
 	// template is a template string that is interrupted by ${ code }.
 	type template struct {
 		text   strings.Builder
@@ -132,7 +161,9 @@ func jsStrings(js string) []string {
 				i += unescape(&t.text, js[i:])
 			case js[i] == '`':
 				out = append(out, t.text.String())
-				open = open[:len(open)-1]
+				if open = open[:len(open)-1]; len(open) == 0 {
+					templates = append(templates, span{start, i})
+				}
 				return i + 1
 			case strings.HasPrefix(js[i:], "${"):
 				t.text.WriteString(placeholder)
@@ -166,6 +197,9 @@ func jsStrings(js string) []string {
 			}
 			i++
 		case c == '`':
+			if len(open) == 0 {
+				start = i + 1
+			}
 			open = append(open, &template{})
 			i = resume(i + 1)
 		case c == '{' && len(open) > 0:
@@ -199,7 +233,10 @@ func jsStrings(js string) []string {
 		}
 		last = min(i, len(js))
 	}
-	return out
+	if len(open) > 0 {
+		templates = append(templates, span{start, len(js)})
+	}
+	return out, templates
 }
 
 // startsRegex reports whether a slash after the code before starts a regex.

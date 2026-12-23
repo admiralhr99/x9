@@ -75,7 +75,8 @@ func (e *HTMLExtractor) extractFromJavaScript(html, sourceURL string) []models.P
 	// URLs in script strings, and in attributes such as data-url
 	markup, scripts := splitScripts(html)
 	params := objectKeys(markup, sourceURL)
-	for _, js := range scripts {
+	for _, s := range scripts {
+		js := html[s.from:s.to]
 		params = append(params, objectKeys(js, sourceURL)...)
 		params = append(params, e.ExtractScriptParameters(js, sourceURL)...)
 	}
