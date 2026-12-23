@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/projectdiscovery/gologger"
@@ -73,26 +74,40 @@ func TestValidate(t *testing.T) {
 	}
 }
 
-// Regression: only the last of several -H was sent.
-func TestRepeatedHeaders(t *testing.T) {
+// One -H may hold several headers. Values have commas and colons as well, so
+// with more than one -H each is a header of its own and its value is exact.
+func TestHeaders(t *testing.T) {
 	t.Setenv("HOME", t.TempDir()) // goflags keeps a file there
-	args, level := os.Args, gologger.DefaultLogger
-	defer func() { os.Args, gologger.DefaultLogger = args, level }()
-	for _, c := range []struct {
-		args []string
-		want string
-	}{
-		{[]string{"-H", "X-One: a", "-H", "Date: Tue, 15 Nov 2026 08:12:31 GMT"}, "X-One: a,Date: Tue, 15 Nov 2026 08:12:31 GMT"},
-		{[]string{"-H", "X-One: a, X-Two: \"b\""}, "X-One: a, X-Two: \"b\""},
-		{nil, ""},
+	args, logger := os.Args, gologger.DefaultLogger
+	defer func() { os.Args, gologger.DefaultLogger = args, logger }()
+	for _, c := range []struct{ given, want []string }{
+		{nil, nil},
+		{[]string{""}, nil},
+		{[]string{"X-One: a"}, []string{"X-One: a"}},
+		{[]string{`X-One: a, X-Two: "b"`}, []string{"X-One: a", `X-Two: "b"`}},
+		{[]string{"X-One:a,X-Two:b"}, []string{"X-One:a", "X-Two:b"}},
+		// one header with a comma in its value
+		{[]string{"X-Forwarded-For: 1.1.1.1, 2.2.2.2,X-Two: b"}, []string{"X-Forwarded-For: 1.1.1.1, 2.2.2.2", "X-Two: b"}},
+		{[]string{"X-Forwarded-For: 1.1.1.1:80, 2.2.2.2:80"}, []string{"X-Forwarded-For: 1.1.1.1:80, 2.2.2.2:80"}},
+		{[]string{"X-Forwarded-For: 2001:db8::1, fe80::1"}, []string{"X-Forwarded-For: 2001:db8::1, fe80::1"}},
+		{[]string{"X-Forwarded-Host: a.example:80, b.example:80"}, []string{"X-Forwarded-Host: a.example:80, b.example:80"}},
+		{[]string{"X-Urls: https://a.example/,https://b.example/"}, []string{"X-Urls: https://a.example/,https://b.example/"}},
+		{[]string{"Date: Tue, 15 Nov 2026 08:12:31 GMT, X-Two: b"}, []string{"Date: Tue, 15 Nov 2026 08:12:31 GMT", "X-Two: b"}},
+		{[]string{`Link: <https://a.example>; rel="next", <https://b.example>; rel="prev"`}, []string{`Link: <https://a.example>; rel="next", <https://b.example>; rel="prev"`}},
+		// repeated
+		{[]string{"X-Custom: a, b:c", "X-Two: d, e: f"}, []string{"X-Custom: a, b:c", "X-Two: d, e: f"}},
+		{[]string{"X-One: a, X-Two: b", ""}, []string{"X-One: a", "X-Two: b"}},
 	} {
-		os.Args = append([]string{"x9", "-l", "urls.txt"}, c.args...)
+		os.Args = []string{"x9", "-l", "urls.txt"}
+		for _, h := range c.given {
+			os.Args = append(os.Args, "-H", h)
+		}
 		cfg, err := Parse()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := cfg.Headers; got != c.want {
-			t.Errorf("%q: got %q, want %q", c.args, got, c.want)
+		if !slices.Equal(cfg.Headers, c.want) {
+			t.Errorf("%q: got %q, want %q", c.given, cfg.Headers, c.want)
 		}
 	}
 }

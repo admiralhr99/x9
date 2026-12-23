@@ -3,6 +3,8 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -44,7 +46,7 @@ type Config struct {
 	FollowRedirects bool
 	SkipSSLVerify   bool
 	Proxy           string
-	Headers         string
+	Headers         []string
 	Cookies         string
 	UserAgent       string
 
@@ -111,7 +113,7 @@ func Parse() (*Config, error) {
 	)
 
 	// HTTP options
-	// Values keep their commas; -H can be given several times.
+	// See splitHeaders.
 	var headers goflags.StringSlice
 	flagSet.CreateGroup("http", "HTTP Options",
 		flagSet.IntVarP(&config.Concurrency, "concurrency", "c", 10, "Number of concurrent requests"),
@@ -119,7 +121,7 @@ func Parse() (*Config, error) {
 		flagSet.BoolVarP(&config.FollowRedirects, "follow-redirects", "f", true, "Follow redirects"),
 		flagSet.BoolVarP(&config.SkipSSLVerify, "insecure", "k", true, "Skip SSL certificate verification"),
 		flagSet.StringVarP(&config.Proxy, "proxy", "x", "", "Proxy URL (e.g., http://127.0.0.1:8080)"),
-		flagSet.StringSliceVarP(&headers, "headers", "H", nil, "Custom header as key:value; repeat it or separate several by comma", goflags.StringSliceOptions),
+		flagSet.StringSliceVarP(&headers, "headers", "H", nil, "Custom header as key:value; repeat it, or separate several by comma", goflags.StringSliceOptions),
 		flagSet.StringVarP(&config.Cookies, "cookies", "C", "", "Cookies as key=value separated by semicolon"),
 		flagSet.StringVarP(&config.UserAgent, "user-agent", "ua", "", "Custom User-Agent string"),
 		flagSet.IntVarP(&config.RateLimit, "rate-limit", "rl", 0, "Maximum requests per second (0 for unlimited)"),
@@ -158,7 +160,7 @@ func Parse() (*Config, error) {
 	if err := flagSet.Parse(); err != nil {
 		return nil, err
 	}
-	config.Headers = strings.Join(headers, ",")
+	config.Headers = splitHeaders(headers)
 
 	// Configure logging based on verbosity
 	if config.Silent {
@@ -170,6 +172,35 @@ func Parse() (*Config, error) {
 	}
 
 	return config, nil
+}
+
+// listedHeader matches the start of a further header in a comma-separated -H.
+// Names could also start with a digit or have dots, but then "10.0.0.2:80" and
+// "b.example:80" in a list of hosts would be headers.
+var listedHeader = regexp.MustCompile(`^\s*[A-Za-z][\w-]*\s*:`)
+
+// splitHeaders returns the headers given with -H. If it is used more than once,
+// each is one header with an exact value. A single one can hold several headers
+// separated by commas; a piece that is no header, such as a part of a date, a
+// URL or an IPv6 address, continues the value before it.
+func splitHeaders(given []string) []string {
+	given = slices.DeleteFunc(given, func(h string) bool { return strings.TrimSpace(h) == "" })
+	if len(given) != 1 {
+		return given
+	}
+	var headers []string
+	for _, piece := range strings.Split(given[0], ",") {
+		name := listedHeader.FindString(piece)
+		starts := name != "" && !strings.HasPrefix(piece[len(name):], "//") && net.ParseIP(strings.TrimSpace(piece)) == nil
+		switch {
+		case strings.TrimSpace(piece) == "":
+		case starts || len(headers) == 0:
+			headers = append(headers, strings.TrimSpace(piece))
+		default:
+			headers[len(headers)-1] += "," + piece
+		}
+	}
+	return headers
 }
 
 // String returns a string representation of the config

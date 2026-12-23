@@ -4,7 +4,6 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -22,7 +21,7 @@ type Options struct {
 	FollowRedirects bool
 	SkipSSLVerify   bool
 	Proxy           string
-	Headers         string
+	Headers         []string // "Name: value" each (-H)
 	Cookies         string
 	UserAgent       string        // overrides the default User-Agent (-ua)
 	RateLimit       int           // max requests per second across all workers, 0 = unlimited (-rl)
@@ -122,28 +121,20 @@ func New(options Options) (*Client, error) {
 	}
 
 	var custom []string
-	if options.Headers != "" {
-		// Headers are comma-separated, but values may hold commas too: a
-		// piece that is no header continues the previous header's value.
-		last := ""
-		for _, piece := range strings.Split(options.Headers, ",") {
-			name, value, _ := strings.Cut(piece, ":")
-			switch {
-			case strings.TrimSpace(piece) == "":
-			case startsHeader(piece):
-				last = strings.TrimSpace(name)
-				headers[last] = strings.TrimSpace(value)
-				custom = append(custom, last)
-			case last != "":
-				headers[last] += "," + strings.TrimRight(piece, " ")
-			default:
-				return nil, fmt.Errorf("invalid header %q, want \"Name: value\"", piece)
-			}
+	for _, h := range options.Headers {
+		name, value, ok := strings.Cut(h, ":")
+		name = strings.TrimSpace(name)
+		if !ok || !headerName.MatchString(name) {
+			return nil, fmt.Errorf("invalid header %q, want \"Name: value\"", h)
 		}
+		// Case does not matter, but the defaults must not stay next to it.
+		name = http.CanonicalHeaderKey(name)
+		headers[name] = strings.TrimSpace(value)
+		custom = append(custom, name)
 	}
 
 	for _, name := range custom {
-		switch http.CanonicalHeaderKey(name) {
+		switch name {
 		case "User-Agent", "Accept", "Accept-Language":
 		default:
 			credentials = append(credentials, name)
@@ -166,15 +157,6 @@ func New(options Options) (*Client, error) {
 
 // headerName matches the names HTTP allows (RFC 9110, "token").
 var headerName = regexp.MustCompile("^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
-
-// startsHeader reports whether a comma-separated piece of -H is a header of its
-// own. A part of a date, a URL or an IPv6 address has a colon as well.
-func startsHeader(piece string) bool {
-	piece = strings.TrimSpace(piece)
-	name, value, ok := strings.Cut(piece, ":")
-	return ok && headerName.MatchString(strings.TrimSpace(name)) &&
-		!strings.HasPrefix(value, "//") && net.ParseIP(piece) == nil
-}
 
 // keepsCredentials reports whether a redirect may carry the user's headers and
 // cookies: to the same host or a subdomain of it, and not from https to http.
