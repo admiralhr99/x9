@@ -127,7 +127,7 @@ x9 -nt -v '<b/mymarker,"mymarker"'
 - `-f, --follow-redirects`: Follow redirects (default: true)
 - `-k, --insecure`: Skip SSL certificate verification (default: true)
 - `-x, --proxy`: Proxy URL (e.g., http://127.0.0.1:8080)
-- `-H, --headers`: Custom header as key:value. Repeat it for more (`-H 'X-One: a' -H 'X-Two: b'`) or separate them by comma; a piece that does not look like `Name: value` continues the previous value (`-H 'X-Forwarded-For: 1.1.1.1, 2.2.2.2'`). They follow redirects only to the same host and its subdomains, and never from https to http
+- `-H, --headers`: Custom header as key:value. Repeat it for more (`-H 'X-One: a' -H 'X-Two: b'`); each value is then sent exactly as given. A single `-H` can also hold several, separated by comma; there, a piece that does not look like `Name: value` continues the previous value (`-H 'X-Forwarded-For: 1.1.1.1, 2.2.2.2'`). They follow redirects only to the same host and its subdomains, and never from https to http
 - `-C, --cookies`: Cookies as key=value separated by semicolon
 - `-ua, --user-agent`: Custom User-Agent string
 - `-rl, --rate-limit`: Maximum requests per second (default: 0, unlimited)

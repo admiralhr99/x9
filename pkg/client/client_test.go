@@ -22,7 +22,7 @@ func echoServer() *httptest.Server {
 func TestUserAgentAndHost(t *testing.T) {
 	srv := echoServer()
 	defer srv.Close()
-	c, _ := New(Options{Timeout: 5, UserAgent: "x9-test", Headers: "Host: vhost.internal"})
+	c, _ := New(Options{Timeout: 5, UserAgent: "x9-test", Headers: []string{"Host: vhost.internal"}})
 	_, body, _, err := c.Get(srv.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -115,25 +115,10 @@ func TestKeepAlive(t *testing.T) {
 	}
 }
 
-// Regression: -H splits on commas, and the pieces without a colon were thrown
-// away, so "Accept: a/b, c/d" was sent as "Accept: a/b".
-func TestHeaderValueWithComma(t *testing.T) {
-	c, err := New(Options{Headers: "X-Forwarded-For: 1.1.1.1, 2.2.2.2,X-Two: b"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := c.headers["X-Forwarded-For"]; got != "1.1.1.1, 2.2.2.2" {
-		t.Errorf("X-Forwarded-For = %q", got)
-	}
-	if got := c.headers["X-Two"]; got != "b" {
-		t.Errorf("X-Two = %q", got)
-	}
-}
-
 // The browser sends the same identity as the client: the user's own headers
 // and User-Agent, but not the client's Accept defaults.
 func TestIdentity(t *testing.T) {
-	c, err := New(Options{Headers: "X-Team: red, Authorization: Bearer a,b"})
+	c, err := New(Options{Headers: []string{"X-Team: red", "Authorization: Bearer a,b"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +126,7 @@ func TestIdentity(t *testing.T) {
 	if len(headers) != 2 || headers["X-Team"] != "red" || headers["Authorization"] != "Bearer a,b" || !strings.HasPrefix(ua, "Mozilla/5.0") {
 		t.Errorf("got %v, %q", headers, ua)
 	}
-	c, _ = New(Options{UserAgent: "one", Headers: "user-agent: two"})
+	c, _ = New(Options{UserAgent: "one", Headers: []string{"user-agent: two"}})
 	if headers, ua := c.Identity(); ua != "two" || len(headers) != 0 {
 		t.Errorf("-H User-Agent: got %v, %q", headers, ua)
 	}
@@ -170,7 +155,7 @@ func TestRedirectsDropCustomHeaders(t *testing.T) {
 	downgrade := httptest.NewTLSServer(redirect(plain.URL))
 	defer downgrade.Close()
 
-	c, err := New(Options{Timeout: 5, FollowRedirects: true, SkipSSLVerify: true, Headers: "X-Api-Key: secret, Authorization: token", Cookies: "sid=1"})
+	c, err := New(Options{Timeout: 5, FollowRedirects: true, SkipSSLVerify: true, Headers: []string{"X-Api-Key: secret", "Authorization: token"}, Cookies: "sid=1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,22 +178,40 @@ func TestRedirectsDropCustomHeaders(t *testing.T) {
 	}
 }
 
-// Regression: a colon anywhere in a piece started a new header, so a date or a
-// list of URLs was cut up and sent as headers such as "15 Nov 2026 08".
-func TestHeaderValueWithCommaAndColon(t *testing.T) {
-	for name, value := range map[string]string{
-		"Date":            "Tue, 15 Nov 2026 08:12:31 GMT",
-		"Link":            `<https://a.example>; rel="next", <https://b.example>; rel="prev"`,
-		"X-Urls":          "https://a.example/,https://b.example/",
-		"X-Forwarded-For": "2001:db8::1, 2001:db8::2",
-	} {
-		c, err := New(Options{Headers: "X-One: a," + name + ": " + value + ",X-Two:b, Host: c:80"})
-		if err != nil {
+// Regression: names are the same in any case, but "user-agent" and the default
+// "User-Agent" were both kept, and chance decided which one a request got.
+func TestHeaderNamesInAnyCase(t *testing.T) {
+	seen := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen[r.UserAgent()+" "+r.Header.Get("Accept")]++
+	}))
+	defer srv.Close()
+	c, err := New(Options{Headers: []string{"user-agent: mine", "ACCEPT: text/plain"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 50 {
+		if _, _, _, err := c.Get(srv.URL); err != nil {
 			t.Fatal(err)
 		}
-		headers, _ := c.Identity()
-		if len(headers) != 4 || headers[name] != value || headers["X-One"] != "a" || headers["X-Two"] != "b" || headers["Host"] != "c:80" {
-			t.Errorf("%s: got %q", name, headers)
+	}
+	if seen["mine text/plain"] != 50 {
+		t.Errorf("sent %v", seen)
+	}
+}
+
+// The value is sent as given, whatever it contains.
+func TestHeaderValueIsExact(t *testing.T) {
+	c, err := New(Options{Headers: []string{"X-Custom: a, b:c", "X-Forward: 10.0.0.1:8080, 10.0.0.2:8080"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h, _ := c.Identity(); len(h) != 2 || h["X-Custom"] != "a, b:c" || h["X-Forward"] != "10.0.0.1:8080, 10.0.0.2:8080" {
+		t.Errorf("got %q", h)
+	}
+	for _, bad := range []string{"no colon", "two words: x", ": x"} {
+		if _, err := New(Options{Headers: []string{bad}}); err == nil {
+			t.Errorf("%q accepted", bad)
 		}
 	}
 }

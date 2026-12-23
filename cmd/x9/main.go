@@ -452,7 +452,7 @@ func printConfig(cfg *config.Config) {
 		gologger.Info().Msgf("Proxy: %s", cfg.Proxy)
 	}
 
-	if cfg.Headers != "" {
+	if len(cfg.Headers) > 0 {
 		gologger.Info().Msgf("Custom Headers: Yes")
 	}
 
