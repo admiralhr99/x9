@@ -96,7 +96,7 @@ x9 -nt -v '<b/mymarker,"mymarker"'
 
 #### Fuzzing Options
 - `-v, --values`: Fuzz values separated by comma (default: `<b/admiralinjected,"admiralinjected",'admiralinjected'`)
-- `-gs, --gen-strategy`: Generation strategy: combine, replace, add (default: combine)
+- `-gs, --gen-strategy`: Generation strategy (default: combine). `combine` tests the URL's own and the added parameters one at a time and keeps the rest of the query, `replace` sends only the tested parameter, `add` is the same as `combine`
 - `-vs, --val-strategy`: Value strategy: suffix, prefix, replace (default: suffix)
 - `-vf, --verify`: Verify successful injections
 - `-e, --extract`: Extract parameters from each page's forms, links and JavaScript
@@ -108,7 +108,7 @@ x9 -nt -v '<b/mymarker,"mymarker"'
 - `-pt, --param-types`: Parameter types to test: normal, reusable, hidden, external (every `-p` name), all (default: all)
 - `-rp, --reuse-params`: Also test each URL with the parameter names seen on other URLs of the same site
 - `-ck, --chunk`: Added parameters per request (default: 1). With `-vf`, a hit is re-tested one parameter at a time
-- `-sens, --sensitivity`: Detection sensitivity (1-10) (default: 5)
+- `-sens, --sensitivity`: Detection sensitivity (1-10) (default: 5). From 8 on, payloads in the values of JavaScript objects (`{"name": "<payload>"}`) count as dangerous too
 - `-ip, --inject-point`: Where to inject the payload: `query` (default), `body`, `json`, `header`
 - `-X, --method`: HTTP method override (default: GET for query/header, POST for body/json)
 - `-diff, --diff-detect`: Flag parameters that change the response (status or length) even without reflection (implies `-vf`). A change is only reported if it happens again and a made-up parameter with the same payload does not cause it too, so a site that starts blocking requests does not turn every parameter into a finding
@@ -123,11 +123,11 @@ x9 -nt -v '<b/mymarker,"mymarker"'
 
 #### Configuration Options
 - `-c, --concurrency`: Number of concurrent requests, in total across all URLs (default: 10)
-- `-t, --timeout`: Request timeout in seconds (default: 10)
+- `-t, --timeout`: Request timeout in seconds, 0 for none (default: 10)
 - `-f, --follow-redirects`: Follow redirects (default: true)
 - `-k, --insecure`: Skip SSL certificate verification (default: true)
 - `-x, --proxy`: Proxy URL (e.g., http://127.0.0.1:8080)
-- `-H, --headers`: Custom headers as key:value separated by comma; a piece without a colon continues the previous value (`-H 'X-Forwarded-For: 1.1.1.1, 2.2.2.2'`). They follow redirects only to the same host and its subdomains, and never from https to http
+- `-H, --headers`: Custom header as key:value. Repeat it for more (`-H 'X-One: a' -H 'X-Two: b'`) or separate them by comma; a piece that does not look like `Name: value` continues the previous value (`-H 'X-Forwarded-For: 1.1.1.1, 2.2.2.2'`). They follow redirects only to the same host and its subdomains, and never from https to http
 - `-C, --cookies`: Cookies as key=value separated by semicolon
 - `-ua, --user-agent`: Custom User-Agent string
 - `-rl, --rate-limit`: Maximum requests per second (default: 0, unlimited)
