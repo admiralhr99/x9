@@ -78,9 +78,35 @@ type Config struct {
 // "Potential vulnerabilities found".
 const DefaultLogLevel = levels.LevelWarning
 
+// list is the value of an option that takes a list. If the option is repeated,
+// the lists are joined; with a plain string only the last one would count.
+type list struct {
+	to    *string // holds the default until the option is given
+	sep   string
+	given bool
+}
+
+func (l *list) String() string {
+	if l.to == nil { // goflags compares with a zero list
+		return ""
+	}
+	return *l.to
+}
+
+func (l *list) Set(value string) error {
+	if before := strings.TrimRight(*l.to, l.sep); l.given && before != "" {
+		value = before + l.sep + value
+	}
+	*l.to, l.given = value, true
+	return nil
+}
+
 // Parse parses command line flags and returns a Config
 func Parse() (*Config, error) {
-	config := &Config{}
+	config := &Config{
+		FuzzValues: `<b/admiralinjected,"admiralinjected",'admiralinjected'`,
+		ParamTypes: "all",
+	}
 	flagSet := goflags.NewFlagSet()
 	flagSet.SetDescription("X9 - Parameter Fuzzing Tool for Bug Bounty Hunters")
 
@@ -92,7 +118,7 @@ func Parse() (*Config, error) {
 
 	// Fuzzing options
 	flagSet.CreateGroup("fuzzing", "Fuzzing",
-		flagSet.StringVarP(&config.FuzzValues, "values", "v", `<b/admiralinjected,"admiralinjected",'admiralinjected'`, "Fuzz values separated by comma"),
+		flagSet.VarP(&list{to: &config.FuzzValues, sep: ","}, "values", "v", "Fuzz values separated by comma; can be repeated"),
 		flagSet.StringVarP(&config.GenerationStrategy, "gen-strategy", "gs", "combine", "Generation strategy: combine, replace, add (same as combine)"),
 		flagSet.StringVarP(&config.ValueStrategy, "val-strategy", "vs", "suffix", "Value strategy: suffix, prefix, replace"),
 		flagSet.BoolVarP(&config.VerifyInjection, "verify", "vf", false, "Verify successful injections"),
@@ -102,7 +128,7 @@ func Parse() (*Config, error) {
 		flagSet.StringVarP(&config.BrowserPath, "browser-path", "bp", "", "Browser to run for -headless (default: an installed Chrome, Chromium or Edge)"),
 		flagSet.BoolVarP(&config.NoSandbox, "no-sandbox", "ns", false, "Run the -headless browser without its sandbox, for root and containers (less safe: the sandbox protects this machine from malicious pages)"),
 		flagSet.BoolVarP(&config.SmartInjection, "smart", "sm", false, "Keep the default value of fields found with -e (payload added per -vs), and report hidden and reusable ones that are not reflected"),
-		flagSet.StringVarP(&config.ParamTypes, "param-types", "pt", "all", "Parameter types to test: normal, reusable, hidden, external (all -p names), all"),
+		flagSet.VarP(&list{to: &config.ParamTypes, sep: ","}, "param-types", "pt", "Parameter types to test: normal, reusable, hidden, external (all -p names), all"),
 		flagSet.BoolVarP(&config.ReuseParams, "reuse-params", "rp", false, "Also test each URL with the parameter names seen on other URLs of the same site"),
 		flagSet.IntVarP(&config.ChunkSize, "chunk", "ck", 1, "Added parameters per request; a hit is re-tested one parameter at a time with -vf"),
 		flagSet.IntVarP(&config.DetectionSensitivity, "sensitivity", "sens", 5, "Detection sensitivity (1-10)"),
@@ -122,12 +148,12 @@ func Parse() (*Config, error) {
 		flagSet.BoolVarP(&config.SkipSSLVerify, "insecure", "k", true, "Skip SSL certificate verification"),
 		flagSet.StringVarP(&config.Proxy, "proxy", "x", "", "Proxy URL (e.g., http://127.0.0.1:8080)"),
 		flagSet.StringSliceVarP(&headers, "headers", "H", nil, "Custom header as key:value; repeat it, or separate several by comma", goflags.StringSliceOptions),
-		flagSet.StringVarP(&config.Cookies, "cookies", "C", "", "Cookies as key=value separated by semicolon"),
+		flagSet.VarP(&list{to: &config.Cookies, sep: "; "}, "cookies", "C", "Cookies as key=value separated by semicolon; can be repeated"),
 		flagSet.StringVarP(&config.UserAgent, "user-agent", "ua", "", "Custom User-Agent string"),
 		flagSet.IntVarP(&config.RateLimit, "rate-limit", "rl", 0, "Maximum requests per second (0 for unlimited)"),
 		flagSet.IntVarP(&config.RetryCount, "retry", "r", 1, "Number of times to retry failed requests"),
 		flagSet.IntVarP(&config.RetryWaitTime, "retry-wait", "rw", 2, "Seconds to wait between retries"),
-		flagSet.StringVarP(&config.FilterStatusCodes, "filter-status", "fs", "", "Only output results with these response status codes (e.g., 200,301-399)"),
+		flagSet.VarP(&list{to: &config.FilterStatusCodes, sep: ","}, "filter-status", "fs", "Only output results with these response status codes (e.g., 200,301-399)"),
 	)
 
 	// Output options

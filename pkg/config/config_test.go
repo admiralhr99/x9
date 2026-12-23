@@ -111,3 +111,35 @@ func TestHeaders(t *testing.T) {
 		}
 	}
 }
+
+// Regression: only the last of several -v, -pt, -fs or -C counted.
+func TestRepeatedLists(t *testing.T) {
+	t.Setenv("HOME", t.TempDir()) // goflags keeps a file there
+	args, logger := os.Args, gologger.DefaultLogger
+	defer func() { os.Args, gologger.DefaultLogger = args, logger }()
+	const values = `<b/admiralinjected,"admiralinjected",'admiralinjected'`
+	for _, c := range []struct {
+		args                          []string
+		values, types, codes, cookies string
+	}{
+		{nil, values, "all", "", ""},
+		{[]string{"-v", "a,b", "-pt", "hidden", "-fs", "200", "-C", "a=1; b=2;"}, "a,b", "hidden", "200", "a=1; b=2;"},
+		{[]string{"-v", "a", "-pt", "hidden", "-fs", "200", "-C", "a=1", "-v", "b, c", "-pt", "normal", "-fs", "500-599", "-C", "b=2"}, "a,b, c", "hidden,normal", "200,500-599", "a=1; b=2"},
+		{[]string{"-v", "a", "-values", "b", "--values=c"}, "a,b,c", "all", "", ""},
+		// the default is a value like any other if it is given
+		{[]string{"-v", values, "-v", "a", "-pt", "all", "-pt", "hidden"}, values + ",a", "all,hidden", "", ""},
+		{[]string{"-v", "a,", "-v", "b", "-C", "a=1; ", "-C", "b=2"}, "a,b", "all", "", "a=1; b=2"},
+		{[]string{"-v", "", "-v", "a", "-C", "", "-C", "b=2"}, "a", "all", "", "b=2"},
+		{[]string{"-v", ""}, "", "all", "", ""},
+	} {
+		os.Args = append([]string{"x9", "-l", "urls.txt"}, c.args...)
+		cfg, err := Parse()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := []string{cfg.FuzzValues, cfg.ParamTypes, cfg.FilterStatusCodes, cfg.Cookies}
+		if want := []string{c.values, c.types, c.codes, c.cookies}; !slices.Equal(got, want) {
+			t.Errorf("%q:\n got %q\nwant %q", c.args, got, want)
+		}
+	}
+}
