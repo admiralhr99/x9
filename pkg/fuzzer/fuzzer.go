@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -157,12 +158,16 @@ func (f *Fuzzer) FuzzURL(urlStr string, parameters []string, includeOriginal boo
 
 	// Generate fuzzed requests based on the injection point (and -ck).
 	byName := make(map[string]models.ParameterInfo, len(paramsToFuzz))
+	added := 0
 	for _, p := range paramsToFuzz {
 		byName[p.Name] = p
+		if _, own := existingParams[p.Name]; !own {
+			added++
+		}
 	}
 	size := f.options.ChunkSize
 	if size > 1 && f.sendsRequests() {
-		size = f.fitChunk(parsedURL, min(size, len(paramsToFuzz)))
+		size = f.fitChunk(parsedURL, min(size, added))
 	}
 	fuzzedURLs := f.generate(parsedURL, paramsToFuzz, size)
 	for i := range fuzzedURLs {
@@ -283,8 +288,9 @@ func (f *Fuzzer) evaluate(page *url.URL, r models.FuzzResult, byName map[string]
 		return r, nil
 	}
 
-	// Check for reflection first.
-	if reflected, fuzzValue := f.detector.DetectReflection(sb, f.options.FuzzValues); reflected {
+	// Check for reflection first. Only the value that was sent counts: another
+	// -v value can be part of it, or left on the page by an earlier request.
+	if reflected, fuzzValue := f.detector.DetectReflection(sb, []string{r.Payload}); reflected {
 		ctx := f.detector.AnalyzeReflection(sb, fuzzValue)
 		r.ReflectionType = ctx.Type
 		r.Sample = ctx.Sample
@@ -403,15 +409,25 @@ func (f *Fuzzer) learnBaseline(u *url.URL) (*baseline.Baseline, error) {
 
 // echoFreeLen is the body length without the bytes that only echo the request
 // back: its query string (pagination and sort links, form actions) and the
-// injected name=value pair. Probes carry a 12-char random name and the value
+// injected name=value pairs. Probes carry a 12-char random name and the value
 // "1" while fuzz requests carry real names and payloads, so on any page that
 // echoes its URL every parameter would otherwise "change the length".
 func echoFreeLen(body string, r models.FuzzResult) int {
-	var echoes []string // longest first, so a pair inside the query isn't counted twice
+	var echoes []string // longest first: a pair is part of the query, and a=1 of aa=1
 	if u, err := url.Parse(r.URL); err == nil && u.RawQuery != "" {
 		echoes = append(echoes, u.RawQuery, strings.ReplaceAll(u.RawQuery, "&", "&amp;"))
 		if r.InjectPoint == "" || r.InjectPoint == PointQuery {
-			echoes = append(echoes, url.Values{r.Parameter: {u.Query().Get(r.Parameter)}}.Encode())
+			names := r.ChunkParams
+			if len(names) == 0 {
+				names = []string{r.Parameter}
+			}
+			sent := u.Query()
+			var pairs []string
+			for _, n := range names {
+				pairs = append(pairs, url.Values{n: {sent.Get(n)}}.Encode())
+			}
+			slices.SortFunc(pairs, func(a, b string) int { return len(b) - len(a) })
+			echoes = append(echoes, pairs...)
 		}
 	}
 	if r.Body != "" { // form or JSON body injection

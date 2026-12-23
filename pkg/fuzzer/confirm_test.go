@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/admiralhr99/x9/internal/models"
 )
 
 func manyParams(n int) []string {
@@ -154,5 +156,28 @@ func TestChunkShrinksToWhatTheServerAccepts(t *testing.T) {
 		if strings.Join(got, " ") != "dangerous:q" {
 			t.Errorf("diff %v: got %v, want [dangerous:q]", diff, got)
 		}
+	}
+}
+
+// Regression: with -ck the pairs of a chunk were not recognised as an echo of
+// the request, so a page that lists them looked changed and was checked again.
+func TestEchoOfAChunk(t *testing.T) {
+	r := models.FuzzResult{
+		URL: "https://t.com/p?a=x&aa=x&b=x", Parameter: "b,a,aa", ChunkParams: []string{"b", "a", "aa"},
+	}
+	if n := echoFreeLen("<i>aa=x</i><i>b=x</i><i>a=x</i>", r); n != len("<i></i><i></i><i></i>") {
+		t.Errorf("%d bytes left, want 21", n)
+	}
+}
+
+// The size check is for the added parameters: a page's own are sent one at a time.
+func TestNoSizeCheckWithoutAChunk(t *testing.T) {
+	var n atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { n.Add(1) }))
+	defer srv.Close()
+	f, _ := newTestFuzzer(t, FuzzOptions{VerifyInjection: true, ChunkSize: 5})
+	f.FuzzURL(srv.URL+"/p?a=1&b=2&c=3", []string{"added"}, false)
+	if n.Load() != 4 {
+		t.Errorf("%d requests for 4 parameters", n.Load())
 	}
 }
