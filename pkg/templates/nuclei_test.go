@@ -160,3 +160,20 @@ func contains(list []string, s string) bool {
 	}
 	return false
 }
+
+// Regression: the description listed the -v values unquoted, so ": " in one
+// made the template invalid and " #" cut the text off.
+func TestInjectionTemplateQuotesValues(t *testing.T) {
+	src, err := InjectionTemplate([]string{"x: zqmark", "'zqmark' #1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parse(t, src)
+	var d struct{ Info struct{ Description string } }
+	if err := yaml.Unmarshal([]byte(src), &d); err != nil {
+		t.Fatal(err)
+	}
+	if want := "(x: zqmark 'zqmark' #1) reflected"; !strings.Contains(d.Info.Description, want) {
+		t.Errorf("description = %q, want it to contain %q", d.Info.Description, want)
+	}
+}

@@ -13,16 +13,6 @@ import (
 	"github.com/projectdiscovery/gologger"
 )
 
-// NucleiTemplate represents a template for Nuclei
-type NucleiTemplate struct {
-	ID          string
-	Name        string
-	Author      string
-	Description string
-	Tags        []string
-	Severity    string
-}
-
 // Generator generates Nuclei templates
 type Generator struct{}
 
@@ -121,7 +111,7 @@ info:
   name: X9 Parameter Injection Detection
   author: admiral
   severity: medium
-  description: Detects x9 payloads (%s) reflected unencoded into an HTML tag, attribute or JavaScript string, in the response or the rendered DOM
+  description: %s
   tags: xss,injection,x9,headless
 
 headless:
@@ -195,7 +185,7 @@ http:
 
     matchers-condition: or
     matchers:
-`, strings.Join(payloads, " "), marksJSON)
+`, yamlQuote("Detects x9 payloads ("+strings.Join(payloads, " ")+") reflected unencoded into an HTML tag, attribute or JavaScript string, in the response or the rendered DOM"), marksJSON)
 
 	if len(tagWords) > 0 {
 		b.WriteString("      - type: word\n        name: html-tag\n        part: body\n        words:\n")
@@ -322,51 +312,5 @@ func writeTemplate(filename, content, what string) error {
 	}
 	absPath, _ := filepath.Abs(filename)
 	gologger.Info().Msgf("%s generated: %s", what, absPath)
-	return nil
-}
-
-// GenerateSSRFTemplate generates a template for detecting SSRF
-func (g *Generator) GenerateSSRFTemplate(filename string) error {
-	template := `id: x9-ssrf-detection
-
-info:
-  name: X9 SSRF Detection
-  author: admiral
-  severity: high
-  description: Detects parameters vulnerable to SSRF
-  tags: ssrf,x9
-
-http:
-  - raw:
-      - |
-        GET {{BaseURL}} HTTP/1.1
-        Host: {{Hostname}}
-        Accept: */*
-        User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.114 Safari/537.36
-
-    matchers-condition: or
-    matchers:
-      - type: word
-        words:
-          - "admiral-ssrf-canary"
-        part: body
-
-    extractors:
-      - type: regex
-        name: ssrf_parameter
-        group: 1
-        regex:
-          - "[?&]([^=&\\s]+=https?%3A%2F%2Fadmiral\\.com[^&\\s]*)"
-          - "[?&]([^=&\\s]+=https?://admiral\\.com[^&\\s]*)"
-        part: request`
-
-	err := os.WriteFile(filename, []byte(template), 0644)
-	if err != nil {
-		return err
-	}
-
-	absPath, _ := filepath.Abs(filename)
-	gologger.Info().Msgf("SSRF template generated: %s", absPath)
-
 	return nil
 }

@@ -368,3 +368,14 @@ func TestUnknownChecks(t *testing.T) {
 		t.Errorf("%d checks in the detector, %d listed", n, len(CheckNames))
 	}
 }
+
+// Regression: the sample of an object value (sensitivity 8 and up) was the text
+// around the payload, not the match.
+func TestObjectValueSample(t *testing.T) {
+	d := New()
+	d.SetSensitivity(8)
+	got := d.AnalyzeReflection(strings.Repeat("a", 200)+`{"name": "x9mark"}`, "x9mark")
+	if got.Type != "javascript" || got.Sample != `{"name": "x9mark"` {
+		t.Errorf("got %s %q", got.Type, got.Sample)
+	}
+}
